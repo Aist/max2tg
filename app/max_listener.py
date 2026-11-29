@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 from datetime import datetime
 from html import escape
@@ -46,6 +47,15 @@ def _guess_media_kind(filename: str) -> str:
     return "document"
 
 
+def _video_rpc_id(value: Any) -> int | None:
+    """Convert a decimal identifier to a nonzero signed 64-bit integer."""
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,19}", value):
+        value = int(value)
+    if type(value) is int and value != 0 and -(1 << 63) <= value < (1 << 63):
+        return value
+    return None
+
+
 async def _send_attach(
     attach: dict,
     client: MaxClient,
@@ -75,19 +85,20 @@ async def _send_attach(
         return True
 
     if atype == "VIDEO":
-        video_id = attach.get("videoId")
+        video_id = _video_rpc_id(attach.get("videoId"))
+        request_chat_id = _video_rpc_id(chat_id)
+        request_message_id = _video_rpc_id(message_id)
         token = attach.get("token")
-        log.info("Get url by chatId=%s video_id=%s messageId=%s", chat_id, video_id, message_id)
-        if video_id and chat_id and message_id:
-            resp = await client.cmd(
-                OpCode.GET_VIDEO_URL,
-                {
-                    "chatId": chat_id,
-                    "videoId": video_id,
-                    "messageId": message_id,
-                    "token": token,
-                },
-            )
+        if video_id is not None and request_chat_id is not None and request_message_id is not None:
+            payload: dict[str, int | str] = {
+                "chatId": request_chat_id,
+                "videoId": video_id,
+                "messageId": request_message_id,
+            }
+            if isinstance(token, str) and token:
+                payload["token"] = token
+            log.info("Get url by chatId=%s videoId=%s messageId=%s", request_chat_id, video_id, request_message_id)
+            resp = await client.cmd(OpCode.GET_VIDEO_URL, payload)
             url = None
             for quality in ("MP4_1080", "MP4_720", "MP4_480", "MP4_360", "MP4_240", "MP4_144"):
                 if resp.get(quality):

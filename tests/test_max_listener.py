@@ -1,7 +1,13 @@
 """Tests for app/max_listener.py — pure helper functions."""
 
-import pytest
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
+
+import lz4.block
+import msgpack
+import pytest
+
+from app.max_client import MaxClient, OpCode
 
 from app.max_listener import _human_size, _guess_media_kind, _send_attach, create_max_client
 
@@ -222,6 +228,51 @@ class TestSendAttachPoll:
 class TestSendAttachVideo:
     """Tests for the VIDEO branch of _send_attach."""
 
+    @pytest.mark.parametrize("video_token", [None, "fixture-video-token"])
+    async def test_video_request_encodes_exact_64_bit_ids(self, video_token):
+        client = MaxClient(token="dummy-test-token", device_id="fixture-device")
+        client._ws = MagicMock(closed=False)
+        client.download_file = AsyncMock(return_value=b"fixture-video")
+        sender = self._make_sender()
+        requests = []
+        video_url = "https://example.invalid/video"
+        message_id = (1 << 63) - 1
+        video_id = (1 << 53) + 1
+        chat_id = -(1 << 63)
+        message = client._parse_message({"chatId": str(chat_id), "message": {"id": message_id}})
+        attach = {"_type": "VIDEO", "videoId": str(video_id), "token": video_token}
+
+        async def receive_request(frame):
+            body = frame[10:]
+            if frame[6]:
+                body = lz4.block.decompress(body, uncompressed_size=len(body) * frame[6])
+            requests.append((int.from_bytes(frame[4:6], "big"), msgpack.unpackb(body, raw=False)))
+            asyncio.create_task(client._handle({
+                "opcode": OpCode.GET_VIDEO_URL,
+                "seq": int.from_bytes(frame[2:4], "big", signed=True),
+                "cmd": 1,
+                "payload": {"MP4_720": video_url},
+            }))
+
+        client._ws.send_bytes = AsyncMock(side_effect=receive_request)
+        assert await _send_attach(attach, client, sender, "hdr", message.chat_id, message.message_id)
+
+        expected = {"chatId": chat_id, "videoId": video_id, "messageId": message_id}
+        if video_token is not None:
+            expected["token"] = video_token
+        assert requests == [(OpCode.GET_VIDEO_URL, expected)]
+        assert all(type(requests[0][1][key]) is int for key in ("chatId", "videoId", "messageId"))
+        sender.send_video.assert_awaited_once()
+
+    @pytest.mark.parametrize("bad_message_id", ["invalid", str(1 << 63), 1.5])
+    async def test_invalid_video_lookup_uses_fallback(self, bad_message_id):
+        client = self._make_client()
+        sender = self._make_sender()
+        attach = {"_type": "VIDEO", "videoId": 31}
+        assert await _send_attach(attach, client, sender, "hdr", 1, bad_message_id)
+        client.cmd.assert_not_awaited()
+        sender.send.assert_awaited_once()
+
     def _make_client(self, cmd_response=None):
         client = MagicMock()
         client.cmd = AsyncMock(return_value=cmd_response or {})
@@ -239,7 +290,7 @@ class TestSendAttachVideo:
     async def test_video_downloaded_and_sent_successfully(self):
         client = self._make_client({"MP4_720": "https://ok.ru/video720.mp4"})
         sender = self._make_sender(send_video_ok=True)
-        attach = {"_type": "VIDEO", "videoId": "vid1", "token": "tok"}
+        attach = {"_type": "VIDEO", "videoId": "31", "token": "tok"}
 
         result = await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -252,7 +303,7 @@ class TestSendAttachVideo:
     async def test_download_uses_omit_origin(self):
         client = self._make_client({"MP4_720": "https://ok.ru/video720.mp4"})
         sender = self._make_sender()
-        attach = {"_type": "VIDEO", "videoId": "vid1"}
+        attach = {"_type": "VIDEO", "videoId": "31"}
 
         await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -266,7 +317,7 @@ class TestSendAttachVideo:
             "MP4_480": "https://ok.ru/480.mp4",
         })
         sender = self._make_sender()
-        attach = {"_type": "VIDEO", "videoId": "vid1"}
+        attach = {"_type": "VIDEO", "videoId": "31"}
 
         await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -276,7 +327,7 @@ class TestSendAttachVideo:
     async def test_falls_back_to_thumbnail_when_telegram_upload_fails(self):
         client = self._make_client({"MP4_720": "https://ok.ru/video720.mp4"})
         sender = self._make_sender(send_video_ok=False)
-        attach = {"_type": "VIDEO", "videoId": "vid1", "thumbnail": "https://max.ru/thumb.jpg"}
+        attach = {"_type": "VIDEO", "videoId": "31", "thumbnail": "https://max.ru/thumb.jpg"}
 
         result = await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -293,7 +344,7 @@ class TestSendAttachVideo:
 
         client.download_file = AsyncMock(side_effect=download_file)
         sender = self._make_sender()
-        attach = {"_type": "VIDEO", "videoId": "vid1", "thumbnail": "https://max.ru/thumb.jpg"}
+        attach = {"_type": "VIDEO", "videoId": "31", "thumbnail": "https://max.ru/thumb.jpg"}
 
         result = await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -305,7 +356,7 @@ class TestSendAttachVideo:
     async def test_falls_back_to_thumbnail_when_no_url_in_response(self):
         client = self._make_client({})
         sender = self._make_sender()
-        attach = {"_type": "VIDEO", "videoId": "vid1", "thumbnail": "https://max.ru/thumb.jpg"}
+        attach = {"_type": "VIDEO", "videoId": "31", "thumbnail": "https://max.ru/thumb.jpg"}
 
         result = await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -330,7 +381,7 @@ class TestSendAttachVideo:
         client = self._make_client({})
         client.download_file = AsyncMock(return_value=None)
         sender = self._make_sender()
-        attach = {"_type": "VIDEO", "videoId": "vid1"}
+        attach = {"_type": "VIDEO", "videoId": "31"}
 
         result = await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
