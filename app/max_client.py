@@ -29,6 +29,15 @@ FRAME_PROTO = 10
 FRAME_LZ4_THRESHOLD = 32
 
 
+def normalize_contact_id(value: Any) -> int | None:
+    """Return a nonzero signed 64-bit contact ID, or None for invalid input."""
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,19}", value):
+        value = int(value)
+    if type(value) is int and value != 0 and -(1 << 63) <= value < (1 << 63):
+        return value
+    return None
+
+
 def _msgpack_default(value: Any) -> msgpack.ExtType:
     """Encode integers outside MsgPack's native range as ext type 1."""
     if isinstance(value, int):
@@ -545,14 +554,15 @@ class MaxClient:
 
     # ── WebSocket RPC: fetch contacts ──────────────────────────────
 
-    async def fetch_contacts(self, contact_ids: list[int]) -> dict:
-        """Fetch contact info via WS opcode 32. Returns raw response payload."""
-        if not contact_ids:
+    async def fetch_contacts(self, contact_ids: list[Any]) -> dict:
+        """Fetch contact info via WS opcode 32 for valid contact IDs."""
+        ids = [contact_id for value in contact_ids if (contact_id := normalize_contact_id(value)) is not None]
+        if not ids:
             return {}
-        resp = await self.cmd(OpCode.CONTACT_GET, {"contactIds": contact_ids})
+        resp = await self.cmd(OpCode.CONTACT_GET, {"contactIds": ids})
         if self.debug:
             self._dump_json("contacts_response.json", resp)
-        log.info("fetch_contacts(%s) → keys: %s", contact_ids, list(resp.keys()))
+        log.info("fetch_contacts(%s) → keys: %s", ids, list(resp.keys()))
         return resp
 
     async def send_message(self, chat_id, text: str, elements=None, attaches=None) -> dict:

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from app.max_client import MaxClient
+from app.max_client import MaxClient, normalize_contact_id
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +28,10 @@ class ContactResolver:
     def user_name(self, user_id: Any) -> str:
         return self.users.get(user_id, str(user_id))
 
-    async def resolve_user(self, user_id: Any) -> str:
+    async def resolve_user(self, value: Any) -> str | None:
+        user_id = normalize_contact_id(value)
+        if user_id is None:
+            return None
         if user_id in self.users:
             return self.users[user_id]
         if user_id in self._fetch_failed:
@@ -44,7 +46,11 @@ class ContactResolver:
 
     async def resolve_users_batch(self, user_ids: list) -> None:
         """Pre-fetch a batch of unknown user IDs in one WS call."""
-        unknown = [uid for uid in user_ids if uid not in self.users and uid not in self._fetch_failed]
+        unknown = [
+            uid for value in user_ids
+            if (uid := normalize_contact_id(value)) is not None
+            and uid not in self.users and uid not in self._fetch_failed
+        ]
         if unknown:
             await self._ws_fetch_contacts(unknown)
 
@@ -52,7 +58,7 @@ class ContactResolver:
 
     def load_snapshot(self, snapshot: dict) -> list:
         profile = snapshot.get("profile", {}).get("contact", {})
-        self._my_id = profile.get("id")
+        self._my_id = normalize_contact_id(profile.get("id"))
         names = profile.get("names", [])
         if names and self._my_id:
             n = names[0]
@@ -76,24 +82,15 @@ class ContactResolver:
             if title:
                 self.chats[cid] = title
 
-            participants = chat.get("participants", {})
-            for uid_str in participants:
-                try:
-                    all_participant_ids.add(int(uid_str))
-                except (ValueError, TypeError):
-                    pass
+            participants = [
+                uid for value in chat.get("participants", {})
+                if (uid := normalize_contact_id(value)) is not None
+            ]
+            all_participant_ids.update(participants)
 
             if not title and ctype == "DIALOG" and self._my_id:
-                peer_id = None
-                for uid in participants:
-                    try:
-                        uid_int = int(uid)
-                    except (ValueError, TypeError):
-                        continue
-                    if uid_int != self._my_id:
-                        peer_id = uid_int
-                        break
-                if peer_id:
+                peer_id = next((uid for uid in participants if uid != self._my_id), None)
+                if peer_id is not None:
                     self.chats[cid] = f"DM:{peer_id}"
 
         log.info(
@@ -125,7 +122,7 @@ class ContactResolver:
         for c in contacts:
             if not isinstance(c, dict):
                 continue
-            uid = c.get("id") or c.get("userId")
+            uid = normalize_contact_id(c.get("id")) or normalize_contact_id(c.get("userId"))
             name = self._extract_name_from_contact(c)
             if uid is not None and name:
                 self.users[uid] = name
@@ -133,7 +130,7 @@ class ContactResolver:
 
         # Maybe the response IS the contact (single user)
         if not contacts and resp.get("id"):
-            uid = resp.get("id")
+            uid = normalize_contact_id(resp.get("id"))
             name = self._extract_name_from_contact(resp)
             if uid and name:
                 self.users[uid] = name
@@ -146,7 +143,7 @@ class ContactResolver:
         if depth > 5:
             return
         if isinstance(obj, dict):
-            uid = obj.get("id") or obj.get("userId")
+            uid = normalize_contact_id(obj.get("id")) or normalize_contact_id(obj.get("userId"))
             name = self._extract_name_from_contact(obj)
             if uid is not None and name and uid not in self.users:
                 self.users[uid] = name

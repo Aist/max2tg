@@ -15,7 +15,9 @@ PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 
 
-def _header(msg: MaxMessage, sender_label: str, chat_label: str, is_dm: bool) -> str:
+def _header(sender_label: str, chat_label: str, is_dm: bool) -> str:
+    if not sender_label:
+        return f"💬 <b>{chat_label or 'Неизвестный отправитель'}</b>"
     if is_dm:
         return f"✉ <b>{sender_label}</b>"
     if chat_label:
@@ -278,14 +280,12 @@ async def _handle_reply_message(
 
 async def _parse_link(link: dict, resolver: ContactResolver):
     inner = link.get("message") or link
-    fwd_sender_id = inner.get("sender") or link.get("sender")
     fwd_text = inner.get("text", "") or link.get("text", "")
     fwd_attaches = inner.get("attaches") or link.get("attaches") or []
-    fwd_sender_label = ""
-    if fwd_sender_id:
-        fwd_sender_label = escape(await resolver.resolve_user(fwd_sender_id))
-    if fwd_sender_label == "" and (chat_name := link.get("chatName", "")):
-        fwd_sender_label = escape(chat_name)
+    fwd_sender_name = await resolver.resolve_user(inner.get("sender"))
+    if fwd_sender_name is None and inner is not link:
+        fwd_sender_name = await resolver.resolve_user(link.get("sender"))
+    fwd_sender_label = escape(fwd_sender_name or link.get("chatName") or "")
     fwd_meaningful = [
         a for a in fwd_attaches
         if isinstance(a, dict) and a.get("_type") not in ("CONTROL", "WIDGET", "INLINE_KEYBOARD", None)
@@ -379,13 +379,11 @@ def create_max_client(
         if msg.is_self:
             return
 
-        sender_label = escape(await resolver.resolve_user(msg.sender_id))
-        is_dm = resolver.is_dm(msg.chat_id)
-        if len(client.chat_ids) == 1:
-            chat_label = ""
-        else:
+        sender_name = await resolver.resolve_user(msg.sender_id)
+        chat_label = ""
+        if msg.chat_id is not None and (sender_name is None or len(client.chat_ids) != 1):
             chat_label = escape(resolver.chat_name(msg.chat_id))
-        header_text = _header(msg, sender_label, chat_label, is_dm)
+        header_text = _header(escape(sender_name or ""), chat_label, resolver.is_dm(msg.chat_id))
         kb = reply_keyboard(msg.chat_id) if reply_enabled else None
 
         link = msg.link

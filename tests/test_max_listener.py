@@ -7,7 +7,7 @@ import lz4.block
 import msgpack
 import pytest
 
-from app.max_client import MaxClient, OpCode
+from app.max_client import MaxClient, OpCode, decode_frame
 
 from app.max_listener import _human_size, _guess_media_kind, _send_attach, create_max_client
 
@@ -413,3 +413,121 @@ class TestCreateMaxClientProxy:
     def test_exclude_chat_ids_defaults_to_empty(self):
         client = create_max_client("tok", "dev", sender=MagicMock())
         assert client.exclude_chat_ids == []
+
+
+@pytest.mark.parametrize("chat_title, chat_filter, sender_id, with_reply, expected_header", [
+    ("Канал <новости>", "-8", None, False, "💬 <b>Канал &lt;новости&gt;</b>"),
+    (None, None, None, False, "💬 <b>-8</b>"),
+    ("Группа", None, 2, False, "💬 <b>Группа</b> | Алиса"),
+    (None, None, "2", True, "✉ <b>Алиса</b>\n↩ <b>Ответ на Борис</b>"),
+])
+async def test_incoming_contact_lookup_preserves_message(
+    chat_title, chat_filter, sender_id, with_reply, expected_header,
+):
+    sender = AsyncMock()
+    client = create_max_client("dummy-token", "fixture-device", sender, max_chat_ids=chat_filter)
+    client.download_file = AsyncMock(return_value=b"fixture photo")
+    contact_requests = []
+    contact_names = {2: "Алиса", 3: "Борис"}
+
+    async def send_frame(frame):
+        request = decode_frame(frame)
+        opcode, seq, payload = request["opcode"], request["seq"], request["payload"]
+        assert opcode == OpCode.CONTACT_GET
+        contact_requests.append(payload)
+        ids = payload["contactIds"]
+        if any(type(contact_id) is not int for contact_id in ids):
+            _queue_contact_reply(client, {
+                "opcode": opcode, "seq": seq, "cmd": 3, "payload": {"error": "proto.payload"},
+            })
+            return
+        _queue_contact_reply(client, {
+            "opcode": opcode, "seq": seq, "cmd": 1,
+            "payload": {"contacts": [{"id": str(contact_id), "name": contact_names[contact_id]}
+                                     for contact_id in ids]},
+        })
+
+    client._ws = MagicMock(closed=False, send_bytes=AsyncMock(side_effect=send_frame))
+    chat = {"id": -8, "type": "DIALOG" if with_reply else "CHAT"}
+    if chat_title:
+        chat["title"] = chat_title
+    await client._on_ready_cb({"chats": [chat]})
+    message = {
+        "id": 10,
+        "text": "текст <сообщения>",
+        "attaches": [{"_type": "PHOTO", "url": "https://example.invalid/photo"}],
+    }
+    if sender_id is not None:
+        message["sender"] = sender_id
+    if with_reply:
+        message["link"] = {"type": "REPLY", "message": {"sender": 3, "text": "цитата <текст>"}}
+
+    parsed = client._parse_message({"chatId": -8, "message": message})
+    assert parsed is not None
+    await client._on_message_cb(parsed)
+
+    expected_requests = [] if sender_id is None else [{"contactIds": [2]}]
+    if with_reply:
+        expected_requests.append({"contactIds": [3]})
+    assert contact_requests == expected_requests
+    quote = "<blockquote>цитата &lt;текст&gt;\n</blockquote>" if with_reply else ""
+    sender.send_photo.assert_awaited_once_with(
+        b"fixture photo", caption=f"{expected_header}\n{quote}текст &lt;сообщения&gt;",
+        reply_markup=None,
+    )
+
+
+async def test_contact_lookup_mixed_batch_and_empty_batch_on_wire():
+    large_id = (1 << 53) + 1
+    invalid = [None, True, False, 1.5, "", "1e3", " 2", "0", 0, [], {}, 1 << 63, -(1 << 63) - 1]
+    client = create_max_client("dummy-token", "fixture-device", AsyncMock())
+    requests = []
+
+    async def send_frame(frame):
+        request = decode_frame(frame)
+        opcode, seq, payload = request["opcode"], request["seq"], request["payload"]
+        requests.append((opcode, payload))
+        _queue_contact_reply(client, {"opcode": opcode, "seq": seq, "cmd": 1, "payload": {"contacts": []}})
+
+    client._ws = MagicMock(closed=False, send_bytes=AsyncMock(side_effect=send_frame))
+    await client.fetch_contacts([None, str(large_id), *invalid, (1 << 63) - 1, -(1 << 63)])
+    assert await client.fetch_contacts(invalid) == {}
+    assert await client.fetch_contacts([]) == {}
+
+    assert requests == [(OpCode.CONTACT_GET, {"contactIds": [large_id, (1 << 63) - 1, -(1 << 63)]})]
+    assert all(type(contact_id) is int for contact_id in requests[0][1]["contactIds"])
+
+    requests.clear()
+    await client._on_ready_cb({
+        "chats": [{"id": -8, "participants": {str(large_id): 0, "0": 0, "invalid": 0, str(1 << 63): 0}}],
+    })
+    assert requests == [(OpCode.CONTACT_GET, {"contactIds": [large_id]})]
+
+
+async def test_reply_without_senders_keeps_text_and_quote():
+    sender = AsyncMock()
+    client = create_max_client("dummy-token", "fixture-device", sender)
+    client._ws = MagicMock(closed=False, send_bytes=AsyncMock())
+    await client._on_ready_cb({"chats": [{"id": -8, "title": "Канал"}]})
+    sender.send.reset_mock()
+
+    parsed = client._parse_message({"chatId": -8, "message": {
+        "id": 10, "sender": None, "text": "текст",
+        "link": {
+            "type": "REPLY", "chatName": "Другой <канал>",
+            "message": {"sender": None, "text": "цитата"},
+        },
+    }})
+    assert parsed is not None
+    await client._on_message_cb(parsed)
+
+    client._ws.send_bytes.assert_not_awaited()
+    sender.send.assert_awaited_once_with(
+        "💬 <b>Канал</b>\n↩ <b>Ответ на Другой &lt;канал&gt;</b>\n<blockquote>цитата\n</blockquote>текст",
+        reply_markup=None,
+    )
+
+
+def _queue_contact_reply(client, reply):
+    # Upstream registers the response waiter after send_bytes returns.
+    asyncio.create_task(client._handle(reply))
