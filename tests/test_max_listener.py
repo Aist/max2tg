@@ -528,6 +528,40 @@ async def test_reply_without_senders_keeps_text_and_quote():
     )
 
 
+async def test_reply_uses_link_sender_when_inner_sender_is_missing():
+    sender = AsyncMock()
+    client = create_max_client("dummy-token", "fixture-device", sender)
+    contact_requests = []
+
+    async def send_frame(frame):
+        request = decode_frame(frame)
+        contact_requests.append(request["payload"])
+        _queue_contact_reply(client, {
+            "opcode": request["opcode"], "seq": request["seq"], "cmd": 1,
+            "payload": {"contacts": [{"id": "2", "name": "Алиса"}]},
+        })
+
+    client._ws = MagicMock(closed=False, send_bytes=AsyncMock(side_effect=send_frame))
+    await client._on_ready_cb({"chats": [{"id": -8, "title": "Канал"}]})
+    sender.send.reset_mock()
+
+    parsed = client._parse_message({"chatId": -8, "message": {
+        "id": 10, "sender": None, "text": "текст",
+        "link": {
+            "type": "REPLY", "sender": 2,
+            "message": {"sender": None, "text": "цитата"},
+        },
+    }})
+    assert parsed is not None
+    await client._on_message_cb(parsed)
+
+    assert contact_requests == [{"contactIds": [2]}]
+    sender.send.assert_awaited_once_with(
+        "💬 <b>Канал</b>\n↩ <b>Ответ на Алиса</b>\n<blockquote>цитата\n</blockquote>текст",
+        reply_markup=None,
+    )
+
+
 def _queue_contact_reply(client, reply):
     # Upstream registers the response waiter after send_bytes returns.
     asyncio.create_task(client._handle(reply))
