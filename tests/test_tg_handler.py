@@ -805,6 +805,55 @@ async def test_album_never_claims_target_from_another_telegram_chat_or_user(fast
     assert len(client.send_message.await_args.kwargs["attaches"]) == 2
 
 
+@pytest.mark.parametrize("during_write", [True, False], ids=["during-write", "awaiting-reply"])
+async def test_album_disconnect_during_send_reports_unconfirmed_without_retry(fast_album, during_write):
+    from app.max_client import MaxClient, OpCode, decode_frame
+
+    client = MaxClient("fixture", "fixture-device")
+    auth = {"cmd": 1, "opcode": OpCode.AUTH_SNAPSHOT, "payload": {"profile": {"contact": {"id": 42}}}}
+    started = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def send_bytes(frame):
+        request = decode_frame(frame)
+        assert request["opcode"] == OpCode.SEND_MESSAGE
+        assert request["payload"]["chatId"] == 42
+        assert [attach["photoToken"] for attach in request["payload"]["message"]["attaches"]] == ["10", "11"]
+        started.set()
+        if during_write:
+            await disconnected.wait()
+            raise ConnectionResetError("fixture socket disconnected")
+
+    old_ws = MagicMock(closed=False, send_bytes=AsyncMock(side_effect=send_bytes))
+    new_ws = MagicMock(closed=False, send_bytes=AsyncMock())
+    client._ws = old_ws
+    await client._handle(auth)
+    client.upload_photo = AsyncMock(side_effect=lambda data: {"_type": "PHOTO", "photoToken": data.decode()})
+
+    ctx = _make_context(user_data={PENDING_REPLY_KEY: 42}, bot_data={"max_client": client})
+    first = _make_album_update(10)
+    await _on_media_reply(first, ctx)
+    await _on_media_reply(_make_album_update(11), ctx)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        old_ws.closed = True
+        if not during_write:
+            # The receive loop cancels the outstanding RPC on disconnect.
+            for pending in client._pending.values():
+                pending.cancel()
+        client._ws = new_ws
+        await client._handle(auth)
+    finally:
+        disconnected.set()
+        await _wait_for_album_delivery(ctx)
+
+    old_ws.send_bytes.assert_awaited_once()
+    new_ws.send_bytes.assert_not_awaited()
+    first.message.reply_text.assert_awaited_once()
+    assert "Max не подтвердил отправку альбома" in first.message.reply_text.await_args.args[0]
+    assert client._pending == {}
+
+
 async def test_album_cancel_during_send_does_not_report_it_as_cancelled(fast_album):
     client = _album_client()
     sending = asyncio.Event()
