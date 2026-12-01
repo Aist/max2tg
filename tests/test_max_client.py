@@ -996,3 +996,70 @@ class TestSafeUrl:
         """
         shown = safe_url("https://api.telegram.org/file/bot123:SECRET/photos/f.jpg")
         assert "SECRET" in shown
+
+
+@pytest.mark.parametrize("query, photos, token", [
+    ("photos=9007199254740993", {"9007199254740993": {"token": "matched"}}, "matched"),
+    ("photoIds=42", {"1": {"token": "other"}, "42": {"token": "matched"}}, "matched"),
+    ("photoIds=42", {"43": {"token": "wrong-photo"}}, None),
+    ("photos=41&photoIds=42", {"42": {"token": "matched"}}, None),
+    ("", {"41": {"token": "first"}, "42": {"token": "second"}}, None),
+    ("", {"42": {"token": "only"}}, "only"),
+])
+async def test_upload_photo_matches_the_slot_photo_id(query, photos, token):
+    client = _make_client()
+    client._ws = Mock(closed=False)
+    client._album_session = (client._ws,)
+    client.cmd = AsyncMock(return_value={"url": f"https://example.invalid/upload?{query}"})
+    response = AsyncMock(status=200, history=())
+    response.json.return_value = {"photos": photos}
+    client._session = Mock(closed=False)
+    client._session.post.return_value = AsyncMock()
+    client._session.post.return_value.__aenter__.return_value = response
+
+    attachment = await client.upload_photo(b"fixture")
+
+    assert attachment == ({"_type": "PHOTO", "photoToken": token} if token is not None else None)
+
+
+async def test_album_session_is_replaced_on_authorization_and_closed_socket():
+    client = _make_client()
+    client._ws = Mock(closed=False)
+    auth = {"cmd": 1, "opcode": OpCode.AUTH_SNAPSHOT, "payload": {"profile": {"contact": {"id": 1}}}}
+    assert client.album_session is None
+    await client._handle(auth)
+    first_session = client.album_session
+    assert first_session is not None
+
+    await client._handle(auth)
+    assert client.album_session is not None and client.album_session is not first_session
+    client._ws.closed = True
+    assert client.album_session is None
+
+    client._ws = Mock(closed=False)
+    assert client.album_session is None
+
+
+async def test_photo_album_logs_neither_signed_urls_nor_tokens(caplog):
+    client = _make_client()
+    signed_url = "https://upload.example.invalid/private-path?signature=private-signature"
+
+    async def reject(frame):
+        request = decode_frame(frame)
+        await client._handle({**request, "cmd": 3, "payload": {"message": signed_url, "token": "private-token"}})
+
+    client._ws = Mock(closed=False, send_bytes=AsyncMock(side_effect=reject))
+    client._album_session = (client._ws,)
+    with caplog.at_level("DEBUG", logger="app.max_client"):
+        assert await client.upload_photo(b"fixture") is None
+        assert not await client.send_message(42, "", attaches=[{"_type": "PHOTO", "photoToken": "private-photo-token"}])
+
+    client.cmd = AsyncMock(return_value={"url": signed_url})
+    client._session = Mock(closed=False)
+    client._session.post.return_value = AsyncMock()
+    client._session.post.return_value.__aenter__.side_effect = OSError(signed_url)
+
+    assert await client.upload_photo(b"fixture") is None
+    assert "stage=request host=upload.example.invalid" in caplog.text
+    assert "detail=OSError" in caplog.text
+    assert "private-" not in caplog.text
