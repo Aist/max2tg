@@ -201,7 +201,6 @@ _TIMEZONE = "Europe/Moscow"
 _BROWSER_HEADERS = {
     "User-Agent": _USER_AGENT,
     "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Accept-Encoding": "gzip, deflate, br, zstd",
     "sec-ch-ua": '"Chromium";v="152", "Google Chrome";v="152", "Not?A_Brand";v="99"',
     "sec-ch-ua-mobile": "?0",
     "sec-ch-ua-platform": '"Linux"',
