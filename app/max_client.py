@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 import lz4.block
@@ -242,6 +242,7 @@ class OpCode(IntEnum):
     GET_MESSAGES = 49
     SEND_MESSAGE = 64
     EDIT_MESSAGE = 67
+    PHOTO_UPLOAD = 80
     GET_VIDEO_URL = 83
     FILE_UPLOAD = 87
     GET_FILE_URL = 88
@@ -278,6 +279,8 @@ class MaxClient:
         self.debug = debug
         self.proxy_url = proxy_url
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._album_session: tuple[aiohttp.ClientWebSocketResponse] | None = None
+        self._photo_send_seqs: set[int] = set()
         self._seq = 0
         self._my_id = None
         self._on_ready_cb = None
@@ -314,30 +317,61 @@ class MaxClient:
 
     # ── transport ──────────────────────────────────────────────────
 
-    async def _send(self, opcode: int, payload: dict) -> int:
-        if not self._ws or self._ws.closed:
+    @property
+    def album_session(self) -> object | None:
+        """Identify the authorized socket that owns an album's upload slots."""
+        ws = self._ws
+        session = self._album_session
+        if session is not None and ws is session[0] and not ws.closed:
+            return session
+        return None
+
+    async def _send(self, opcode: int, payload: dict, *, pending: asyncio.Future | None = None) -> int:
+        ws = self._ws
+        if not ws or ws.closed:
             return -1
         seq = self._seq
         self._seq = -32768 if seq == 32767 else seq + 1
         frame = encode_frame(cmd=0, seq=seq, opcode=opcode, payload=payload)
-        payload_preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
-        log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, self._mask_sensitive(payload_preview[:800]))
-        await self._ws.send_bytes(frame)
+        self._photo_send_seqs.discard(seq)
+        photo_send = opcode == OpCode.SEND_MESSAGE and any(
+            attachment.get("_type") == "PHOTO"
+            for attachment in payload.get("message", {}).get("attaches", [])
+        )
+        if photo_send:
+            self._photo_send_seqs.add(seq)
+            log.debug(">>> SEND photo album op=%d seq=%d", opcode, seq)
+        else:
+            payload_preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
+            log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, self._mask_sensitive(payload_preview[:800]))
+        # Register before the write can yield to the reader. Keep cleanup tied to this future.
+        if pending is not None:
+            self._pending[seq] = pending
+        try:
+            await ws.send_bytes(frame)
+        except (Exception, asyncio.CancelledError):
+            if pending is not None and self._pending.get(seq) is pending:
+                self._pending.pop(seq)
+            raise
         return seq
 
     async def cmd(self, opcode: int, payload: dict, timeout: float = 10) -> dict:
         """Send a request and wait for the response (cmd=1 with same seq)."""
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict] = loop.create_future()
-        seq = await self._send(opcode, payload)
-        self._pending[seq] = fut
+        ws = self._ws
+        if ws is None or ws.closed:
+            return {}
+        fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+        seq = await self._send(opcode, payload, pending=fut)
         try:
+            if self._ws is not ws or ws.closed:
+                return {}
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
             log.warning("cmd timeout: op=%d seq=%d", opcode, seq)
             return {}
         finally:
-            self._pending.pop(seq, None)
+            if self._pending.get(seq) is fut:
+                self._pending.pop(seq)
 
     async def _heartbeat_loop(self):
         while True:
@@ -405,6 +439,8 @@ class MaxClient:
                     log.exception("Connection error")
 
                 finally:
+                    self._album_session = None
+                    self._photo_send_seqs.clear()
                     if self._heartbeat_task:
                         self._heartbeat_task.cancel()
                     for fut in self._pending.values():
@@ -455,6 +491,14 @@ class MaxClient:
         seq = data.get("seq")
         payload = data.get("payload", {})
 
+        if cmd == 3 and (op == OpCode.PHOTO_UPLOAD
+                         or (op == OpCode.SEND_MESSAGE and seq in self._photo_send_seqs)):
+            fut = self._pending.pop(seq, None)
+            if fut is not None and not fut.done():
+                fut.set_result({})
+            log.warning("<<< ERROR photo album op=%s seq=%s", op, seq)
+            return
+
         # cmd=1 is a response to our request — resolve the pending future
         if cmd == 1 and seq in self._pending:
             fut = self._pending.pop(seq)
@@ -489,6 +533,7 @@ class MaxClient:
 
             elif op == OpCode.AUTH_SNAPSHOT and cmd == 1:
                 self._my_id = payload.get("profile", {}).get("contact", {}).get("id")
+                self._album_session = (self._ws,) if self._my_id is not None and self._ws is not None else None
                 log.info("Authorized! my_id=%s", self._my_id)
                 if self.debug:
                     self._dump_json("snapshot.json", payload)
@@ -586,6 +631,81 @@ class MaxClient:
         log.info("send_message(chat=%s, attaches=%d) → %s",
                  chat_id, len(attaches or []), "OK" if resp else "FAIL")
         return resp
+
+    async def upload_photo(self, data: bytes) -> dict | None:
+        """Upload one photo and return the PHOTO attachment for SEND_MESSAGE."""
+        ws = self.album_session
+        if ws is None:
+            return None
+        host = None
+        status = None
+        redirected = None
+        stage = "slot"
+
+        def failed(detail: str) -> None:
+            log.warning("MAX photo upload failed: stage=%s host=%s status=%s bytes=%d redirected=%s detail=%s",
+                        stage, host, status, len(data), redirected, detail)
+
+        session = None
+        close_after = False
+        try:
+            slot = await self.cmd(OpCode.PHOTO_UPLOAD, {"count": 1, "profile": False})
+            if self.album_session is not ws:
+                return None
+            url = slot.get("url")
+            if not isinstance(url, str) or not url:
+                return failed("upload URL is missing")
+            parsed = urlsplit(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                return failed("invalid upload URL")
+            if re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", parsed.hostname):
+                host = parsed.hostname
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            photo_ids = set(query.get("photos", []) + query.get("photoIds", []))
+            if len(photo_ids) > 1 or "" in photo_ids:
+                return failed("upload slot does not identify a single photo")
+            photo_id = next(iter(photo_ids), None)
+
+            stage = "request"
+            session = self._session
+            close_after = session is None or session.closed
+            if close_after:
+                session = aiohttp.ClientSession(headers=_BROWSER_HEADERS, connector=self._make_connector())
+            form = aiohttp.FormData()
+            form.add_field("file", data, filename="photo.jpg", content_type="image/jpeg")
+            async with session.post(url, data=form, headers=_HTTP_HEADERS,
+                                    timeout=aiohttp.ClientTimeout(total=300)) as response:
+                status, redirected = response.status, bool(response.history)
+                if status != 200:
+                    return failed("unexpected HTTP status")
+                stage = "json"
+                result = await response.json(content_type=None)
+        except (aiohttp.ClientError, OSError, ValueError) as error:
+            # Exception messages and response headers can contain the signed URL.
+            detail = type(error).__name__
+            if isinstance(error, aiohttp.ClientResponseError):
+                if error.history:
+                    redirected = True
+                if error.status:
+                    detail += f" (exception status {error.status})"
+            return failed(detail)
+        finally:
+            if close_after and session is not None:
+                await session.close()
+
+        if self.album_session is not ws:
+            return None
+        stage = "result"
+        photos = result.get("photos") if isinstance(result, dict) and "error_msg" not in result else None
+        if not isinstance(photos, dict):
+            return failed("photos mapping is missing")
+        if photo_id is None and len(photos) == 1:
+            photo_id = next(iter(photos))
+        photo = photos.get(photo_id) if photo_id is not None else None
+        token = photo.get("token") if isinstance(photo, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            return failed("expected photo token is missing")
+        return {"_type": "PHOTO", "photoToken": token}
 
     async def upload_file(self, data: bytes, filename: str) -> dict | None:
         """Upload a file to Max and return an attach dict ready for send_message().

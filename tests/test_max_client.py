@@ -186,6 +186,7 @@ class TestBinaryFrameCodec:
         sent = decode_frame(client._ws.send_bytes.await_args.args[0])
         assert sent["opcode"] == OpCode.HEARTBEAT_PING
         assert sent["payload"] == {"interactive": True}
+        assert client._pending == {}
 
     @pytest.mark.asyncio
     async def test_run_skips_invalid_frame_without_reconnecting(self, caplog):
@@ -567,6 +568,145 @@ class TestParseMessage:
         payload = {"chatId": 5, "message": {}}
         msg = client._parse_message(payload)
         assert msg is None
+
+
+class TestRPCTransport:
+    @pytest.mark.parametrize("opcode, payload, response", [
+        (OpCode.CONTACT_GET, {"contactIds": [42]}, {"contacts": [{"id": 42}]}),
+        (OpCode.FILE_UPLOAD, {"count": 1}, {"info": [{"fileId": 42}]}),
+        (OpCode.GET_FILE_URL, {"fileId": 42}, {"url": "https://example.invalid/file"}),
+        (OpCode.GET_VIDEO_URL, {"videoId": 42}, {"url": "https://example.invalid/video"}),
+    ])
+    async def test_immediate_reply_is_resolved_before_write_returns(self, opcode, payload, response):
+        client = _make_client()
+
+        async def send_bytes(frame):
+            request = decode_frame(frame)
+            assert request["opcode"] == opcode
+            assert request["payload"] == payload
+            seq = request["seq"]
+            assert seq in client._pending
+            await client._handle({"cmd": 1, "seq": seq, "opcode": opcode, "payload": response})
+            assert seq not in client._pending
+
+        client._ws = Mock(closed=False, send_bytes=AsyncMock(side_effect=send_bytes))
+        if opcode == OpCode.CONTACT_GET:
+            result = await client.fetch_contacts([None, "42"])
+        else:
+            result = await client.cmd(opcode, payload, timeout=0.1)
+
+        assert result == response
+        client._ws.send_bytes.assert_awaited_once()
+        assert client._pending == {}
+
+    async def test_write_exception_removes_only_its_own_pending_request(self):
+        client = _make_client()
+        other = asyncio.get_running_loop().create_future()
+        client._pending[5] = other
+
+        async def fail_write(frame):
+            assert decode_frame(frame)["seq"] in client._pending
+            raise ConnectionResetError("fixture write failure")
+
+        client._ws = Mock(closed=False, send_bytes=AsyncMock(side_effect=fail_write))
+        try:
+            with pytest.raises(ConnectionResetError, match="fixture write failure"):
+                await client.cmd(OpCode.CONTACT_GET, {"contactIds": [42]})
+            assert client._pending == {5: other}
+            assert not other.done()
+        finally:
+            other.cancel()
+
+    @pytest.mark.parametrize("during_write", [True, False], ids=["during-write", "awaiting-reply"])
+    async def test_cancelling_photo_upload_removes_pending(self, during_write):
+        client = _make_client()
+        started = asyncio.Event()
+
+        async def send_bytes(frame):
+            assert decode_frame(frame)["opcode"] == OpCode.PHOTO_UPLOAD
+            started.set()
+            if during_write:
+                await asyncio.Future()
+
+        client._ws = Mock(closed=False, send_bytes=AsyncMock(side_effect=send_bytes))
+        client._album_session = (client._ws,)
+        client._session = Mock()
+        task = asyncio.create_task(client.upload_photo(b"fixture"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert list(client._pending) == [0]
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert client._pending == {}
+        client._session.post.assert_not_called()
+
+    async def test_handshake_and_login_leave_no_pending_request(self):
+        client = _make_client()
+        client._ws = Mock(closed=False, send_bytes=AsyncMock())
+
+        await client._handle({"cmd": 1, "seq": -1, "opcode": OpCode.HANDSHAKE, "payload": {}})
+
+        login = decode_frame(client._ws.send_bytes.await_args.args[0])
+        assert login["opcode"] == OpCode.AUTH_SNAPSHOT
+        assert login["payload"]["token"] == client.token
+        assert client._pending == {}
+
+        await client._handle({"cmd": 1, "seq": login["seq"], "opcode": OpCode.AUTH_SNAPSHOT,
+                              "payload": {"profile": {"contact": {"id": 42}}}})
+        assert client._my_id == 42
+        assert client.album_session is not None
+        assert client._pending == {}
+
+    @pytest.mark.parametrize("outcome", ["success", "timeout", "cancel"])
+    async def test_photo_log_redaction_survives_completion_until_sequence_reuse(self, caplog, outcome):
+        client = _make_client()
+        client._seq = photo_seq = -32768
+        sent = asyncio.Event()
+
+        async def send_photo(frame):
+            request = decode_frame(frame)
+            sent.set()
+            if outcome == "success":
+                await client._handle({**request, "cmd": 1, "payload": {"message": {"id": 42}}})
+
+        client._ws = Mock(closed=False, send_bytes=AsyncMock(side_effect=send_photo))
+        payload = {"message": {"attaches": [{"_type": "PHOTO", "photoToken": "fixture-token"}]}}
+        if outcome == "cancel":
+            task = asyncio.create_task(client.cmd(OpCode.SEND_MESSAGE, payload))
+            try:
+                await asyncio.wait_for(sent.wait(), timeout=1)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        else:
+            response = await client.cmd(OpCode.SEND_MESSAGE, payload, timeout=0)
+            assert response == ({"message": {"id": 42}} if outcome == "success" else {})
+
+        assert client._pending == {}
+        assert photo_seq in client._photo_send_seqs
+        await client._handle({"cmd": 3, "seq": photo_seq, "opcode": OpCode.SEND_MESSAGE,
+                              "payload": {"message": "https://example.invalid/?sig=fixture-secret"}})
+        assert "ERROR photo album" in caplog.text
+        assert "fixture-secret" not in caplog.text
+
+        async def reject_plain_message(frame):
+            request = decode_frame(frame)
+            if request["opcode"] == OpCode.SEND_MESSAGE:
+                await client._handle({**request, "cmd": 3, "payload": {"message": "fixture ordinary error"}})
+
+        client._ws.send_bytes.side_effect = reject_plain_message
+        client._seq = 32767
+        await client._send(OpCode.HEARTBEAT_PING, {"interactive": False})
+        assert photo_seq in client._photo_send_seqs
+        assert await client.send_message(42, "plain reply") == {}
+        assert decode_frame(client._ws.send_bytes.await_args.args[0])["seq"] == photo_seq
+        assert photo_seq not in client._photo_send_seqs
+        assert "fixture ordinary error" in caplog.text
+        assert client._pending == {}
 
 
 # ---------------------------------------------------------------------------
@@ -996,3 +1136,70 @@ class TestSafeUrl:
         """
         shown = safe_url("https://api.telegram.org/file/bot123:SECRET/photos/f.jpg")
         assert "SECRET" in shown
+
+
+@pytest.mark.parametrize("query, photos, token", [
+    ("photos=9007199254740993", {"9007199254740993": {"token": "matched"}}, "matched"),
+    ("photoIds=42", {"1": {"token": "other"}, "42": {"token": "matched"}}, "matched"),
+    ("photoIds=42", {"43": {"token": "wrong-photo"}}, None),
+    ("photos=41&photoIds=42", {"42": {"token": "matched"}}, None),
+    ("", {"41": {"token": "first"}, "42": {"token": "second"}}, None),
+    ("", {"42": {"token": "only"}}, "only"),
+])
+async def test_upload_photo_matches_the_slot_photo_id(query, photos, token):
+    client = _make_client()
+    client._ws = Mock(closed=False)
+    client._album_session = (client._ws,)
+    client.cmd = AsyncMock(return_value={"url": f"https://example.invalid/upload?{query}"})
+    response = AsyncMock(status=200, history=())
+    response.json.return_value = {"photos": photos}
+    client._session = Mock(closed=False)
+    client._session.post.return_value = AsyncMock()
+    client._session.post.return_value.__aenter__.return_value = response
+
+    attachment = await client.upload_photo(b"fixture")
+
+    assert attachment == ({"_type": "PHOTO", "photoToken": token} if token is not None else None)
+
+
+async def test_album_session_is_replaced_on_authorization_and_closed_socket():
+    client = _make_client()
+    client._ws = Mock(closed=False)
+    auth = {"cmd": 1, "opcode": OpCode.AUTH_SNAPSHOT, "payload": {"profile": {"contact": {"id": 1}}}}
+    assert client.album_session is None
+    await client._handle(auth)
+    first_session = client.album_session
+    assert first_session is not None
+
+    await client._handle(auth)
+    assert client.album_session is not None and client.album_session is not first_session
+    client._ws.closed = True
+    assert client.album_session is None
+
+    client._ws = Mock(closed=False)
+    assert client.album_session is None
+
+
+async def test_photo_album_logs_neither_signed_urls_nor_tokens(caplog):
+    client = _make_client()
+    signed_url = "https://upload.example.invalid/private-path?signature=private-signature"
+
+    async def reject(frame):
+        request = decode_frame(frame)
+        await client._handle({**request, "cmd": 3, "payload": {"message": signed_url, "token": "private-token"}})
+
+    client._ws = Mock(closed=False, send_bytes=AsyncMock(side_effect=reject))
+    client._album_session = (client._ws,)
+    with caplog.at_level("DEBUG", logger="app.max_client"):
+        assert await client.upload_photo(b"fixture") is None
+        assert not await client.send_message(42, "", attaches=[{"_type": "PHOTO", "photoToken": "private-photo-token"}])
+
+    client.cmd = AsyncMock(return_value={"url": signed_url})
+    client._session = Mock(closed=False)
+    client._session.post.return_value = AsyncMock()
+    client._session.post.return_value.__aenter__.side_effect = OSError(signed_url)
+
+    assert await client.upload_photo(b"fixture") is None
+    assert "stage=request host=upload.example.invalid" in caplog.text
+    assert "detail=OSError" in caplog.text
+    assert "private-" not in caplog.text

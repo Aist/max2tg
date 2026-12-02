@@ -11,7 +11,7 @@ from telegram.error import BadRequest, NetworkError
 
 from app.config import load_settings
 from app.max_listener import create_max_client
-from app.tg_handler import build_tg_app
+from app.tg_handler import build_tg_app, stop_media_groups
 from app.tg_sender import TelegramSender
 
 threading.stack_size(524288)
@@ -134,6 +134,7 @@ async def main():
         if tg_app:
             await tg_app.updater.stop()
             await tg_app.stop()
+            await stop_media_groups(tg_app)
             await tg_app.shutdown()
         await sender.stop()
 

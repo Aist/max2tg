@@ -236,6 +236,8 @@ Max (WebSocket) ──→ max2tg ──→ [SOCKS5 proxy] ──→ Telegram Bot
 2. Новые входящие сообщения пересылаются в указанный Telegram-чат
 3. Если `REPLY_ENABLED=true`, под каждым сообщением появляется кнопка «Ответить» — нажав её, можно отправить обратно в соответствующий чат Max текст или вложение: фото, документ, видео, голосовое или аудио. Подпись к файлу уходит текстом сообщения. Telegram отдаёт ботам файлы размером до 20 МБ — более крупные вложения переслать не получится
 
+**Фотоальбомы Telegram → Max.** После нажатия «Ответить» можно отправить альбом из 2–10 фотографий с сохранением порядка и подписей. Смешанные альбомы с видео или документами не поддерживаются.
+
 ## Приватность и логи
 
 Логи и отладочные дампы содержат вашу переписку — учитывайте это, прежде чем куда-то их отправлять.
@@ -522,6 +524,8 @@ Max (WebSocket) ──→ max2tg ──→ [SOCKS5 proxy] ──→ Telegram Bot
 1. The app connects to Max via WebSocket (`wss://api.oneme.ru/websocket`, a binary protocol: MessagePack packets, optionally LZ4-compressed) using your account credentials
 2. Incoming messages are forwarded to the specified Telegram chat
 3. If `REPLY_ENABLED=true`, each message includes a "Reply" button — press it and send back either text or an attachment (photo, document, video, voice or audio) to the corresponding Max chat. A file's caption is forwarded as the message text. Telegram caps bot file downloads at 20 MB, so larger attachments cannot be forwarded
+
+**Telegram photo albums → Max.** After pressing "Reply", you can send an album of 2–10 photos, preserving their order and captions. Mixed albums containing videos or documents are not supported.
 
 ## Privacy and logs
 
