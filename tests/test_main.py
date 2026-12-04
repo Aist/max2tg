@@ -1,11 +1,40 @@
 """Tests for app/main.py — polling error logging."""
 
 import logging
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from telegram import BotCommand
 from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, TimedOut
 
-from app.main import _log_polling_error
+from app.main import _log_polling_error, _register_chat_picker_command
+
+
+@pytest.mark.parametrize("already_registered", [False, True])
+async def test_chat_picker_menu_preserves_existing_commands(already_registered):
+    commands = (BotCommand("start", "Начать"), BotCommand("cancel", "Отменить"))
+    if already_registered:
+        commands += (BotCommand("chats", "Существующее описание"),)
+    bot = Mock(get_my_commands=AsyncMock(return_value=commands), set_my_commands=AsyncMock(return_value=True))
+    await _register_chat_picker_command(bot)
+    if already_registered:
+        bot.set_my_commands.assert_not_awaited()
+    else:
+        bot.set_my_commands.assert_awaited_once_with([*commands, BotCommand("chats", "Выбрать чат MAX")])
+
+
+@pytest.mark.parametrize("failure", ["read", "write", "unconfirmed"])
+async def test_chat_picker_menu_failures_are_nonfatal(failure, caplog):
+    bot = Mock(get_my_commands=AsyncMock(return_value=()), set_my_commands=AsyncMock(return_value=False))
+    if failure == "read":
+        bot.get_my_commands.side_effect = TimedOut()
+    elif failure == "write":
+        bot.set_my_commands.side_effect = BadRequest("private server detail")
+    await _register_chat_picker_command(bot)
+    assert "/chats" in caplog.text
+    assert "private server detail" not in caplog.text
+    if failure == "read":
+        bot.set_my_commands.assert_not_awaited()
 
 
 def _records(caplog, level):

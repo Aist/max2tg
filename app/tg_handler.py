@@ -1,10 +1,12 @@
 import asyncio
 import html
 import logging
+import secrets
+import time
 
 from dataclasses import dataclass, field
 
-from telegram import Message, Update
+from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -15,6 +17,7 @@ from telegram.ext import (
 )
 import telegram.constants
 
+from app.chat_directory import PAGE_SIZE, ChatDirectory
 from app.max_client import MaxClient
 
 log = logging.getLogger(__name__)
@@ -25,6 +28,14 @@ PENDING_REPLY_LABEL_KEY = "pending_reply_label"
 _ALLOWED_CHAT_ID_KEY = "allowed_chat_id"
 
 _REPLY_ORIGIN_KEY = "pending_reply_origin"
+_PICKER_REPLY_KEY = "pending_chat_picker_reply"
+_PICKER_KEY = "chat_picker_menu"
+_PICKER_TTL = 300
+_PICKER_PROMPT = "ответьте на это сообщение, чтобы отправить в MAX → "
+_PICKER_PROMPT_FOOTER = "Для отмены используйте /cancel."
+_PICKER_EXPIRED = "Этот список устарел. Откройте /chats ещё раз."
+_PICKER_SNAPSHOT_ONLY = "Показаны чаты из начальной загрузки MAX."
+_MAX_UNAVAILABLE = "⚠️ Max клиент не подключён."
 _ALBUMS_KEY = "tg_albums"
 _ALBUM_IDLE_SECONDS = 1.5
 _ALBUM_MAX_WAIT_SECONDS = 8
@@ -34,6 +45,26 @@ _ALBUM_MAX_ACTIVE = 8
 _ALBUM_HISTORY_SECONDS = 24 * 60 * 60
 _ALBUM_INCOMPLETE = "⚠️ Часть вложений пришла после окончания сбора. Отправьте альбом заново."
 _AlbumKey = tuple[int, int, str]
+
+
+@dataclass
+class _ChatPicker:
+    directory: ChatDirectory
+    owner_id: int
+    chat_id: int
+    expires_at: float
+    message_id: int | None = None
+    nonce: str = ""
+    offset: int = 0
+    choices: list[tuple[int, str]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _PickerReply:
+    session: object
+    owner_id: int
+    message_id: int
+    expires_at: float
 
 
 @dataclass
@@ -97,8 +128,172 @@ async def stop_media_groups(app: Application) -> None:
 
 def _take_reply(user_data) -> tuple[int | str | None, str | None]:
     user_data.pop(_REPLY_ORIGIN_KEY, None)
+    user_data.pop(_PICKER_REPLY_KEY, None)
     return user_data.pop(PENDING_REPLY_KEY, None), user_data.pop(PENDING_REPLY_LABEL_KEY, None)
 
+
+def _set_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, target: int | str, label: str,
+               picker_reply: _PickerReply | None = None) -> None:
+    user_data = context.user_data
+    user_data.pop(_PICKER_REPLY_KEY, None)
+    if picker_reply is not None:
+        user_data[_PICKER_REPLY_KEY] = picker_reply
+    user_data[PENDING_REPLY_KEY] = target
+    user_data[PENDING_REPLY_LABEL_KEY] = label
+    user_data[_REPLY_ORIGIN_KEY] = (update.effective_chat.id, update.update_id)
+
+
+def _matches_reply_anchor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    pending = context.user_data.get(_PICKER_REPLY_KEY)
+    message = update.message
+    original = message.reply_to_message if message is not None else None
+    if pending is None:
+        # A reply to an old picker prompt must never consume a legacy selection.
+        text = getattr(original, "text", None)
+        sender = getattr(original, "from_user", None)
+        return not (isinstance(text, str) and _PICKER_PROMPT.lower() in text.lower()
+                    and text.endswith("\n" + _PICKER_PROMPT_FOOTER)
+                    and sender is not None and sender.id == context.bot.id)
+    client = context.bot_data.get("max_client")
+    if client is None or client.album_session is not pending.session or time.monotonic() >= pending.expires_at:
+        _take_reply(context.user_data)
+        return False
+    chat_id, selected_at = context.user_data[_REPLY_ORIGIN_KEY]
+    return (original is not None and original.message_id == pending.message_id
+            and message.chat_id == chat_id
+            and message.from_user is not None and message.from_user.id == pending.owner_id
+            and update.update_id > selected_at)
+
+
+def _new_directory(client: MaxClient | None) -> ChatDirectory | None:
+    if client is not None and (session := client.album_session) is not None:
+        if (snapshot := client.chat_picker_snapshot) is not None:
+            return ChatDirectory(client, session, snapshot)
+    return None
+
+
+async def _picker_view(menu: _ChatPicker, notice: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    menu.choices = await menu.directory.page(menu.offset)
+    menu.nonce = secrets.token_hex(8)
+    prefix = f"chats:{menu.nonce}:"
+    rows = [[InlineKeyboardButton(label, callback_data=f"{prefix}pick{index}")]
+            for index, (_, label) in enumerate(menu.choices)]
+    navigation = []
+    if menu.offset:
+        navigation.append(InlineKeyboardButton("Назад", callback_data=f"{prefix}prev"))
+    if menu.offset + PAGE_SIZE < len(menu.directory.recipients) or menu.directory.marker is not None:
+        navigation.append(InlineKeyboardButton("Дальше", callback_data=f"{prefix}next"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([
+        InlineKeyboardButton("Обновить", callback_data=f"{prefix}refresh"),
+        InlineKeyboardButton("Отмена", callback_data=f"{prefix}cancel"),
+    ])
+    text = "Кому отправить сообщение в MAX?" if menu.choices else "На этой странице нет доступных диалогов и групп."
+    if notice:
+        text += f"\n{notice}"
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _on_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message, user = update.message, update.effective_user
+    if message is None or user is None or message.chat_id != context.bot_data.get(_ALLOWED_CHAT_ID_KEY):
+        return
+    _take_reply(context.user_data)
+    context.user_data.pop(_PICKER_KEY, None)
+    directory = _new_directory(context.bot_data.get("max_client"))
+    if directory is None:
+        await message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
+        return
+    menu = _ChatPicker(directory, user.id, message.chat_id, time.monotonic() + _PICKER_TTL)
+    context.user_data[_PICKER_KEY] = menu
+    text, markup = await _picker_view(menu, _PICKER_SNAPSHOT_ONLY if directory.marker is None else None)
+    if context.user_data.get(_PICKER_KEY) is menu and directory.is_current:
+        sent = await message.reply_text(text, reply_markup=markup, disable_notification=True)
+        menu.message_id = sent.message_id
+
+
+async def _on_chat_picker_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    message, user = query.message, update.effective_user
+    menu = context.user_data.get(_PICKER_KEY)
+    _, nonce, action = query.data.split(":", 2)
+    if (menu is None or not isinstance(message, Message) or user is None
+            or user.id != menu.owner_id or message.chat_id != menu.chat_id
+            or message.chat_id != context.bot_data.get(_ALLOWED_CHAT_ID_KEY)
+            or message.message_id != menu.message_id or not nonce or nonce != menu.nonce
+            or time.monotonic() >= menu.expires_at or not menu.directory.is_current
+            or context.bot_data.get("max_client") is not menu.directory.client):
+        await query.answer(_PICKER_EXPIRED)
+        return
+
+    choice = int(action[4:]) if action.startswith("pick") else None
+    if choice is not None and choice >= len(menu.choices):
+        await query.answer(_PICKER_EXPIRED)
+        return
+    menu.nonce = ""
+    await query.answer()
+    if context.user_data.get(_PICKER_KEY) is not menu:
+        return
+    if not menu.directory.is_current:
+        await query.edit_message_text(_PICKER_EXPIRED)
+        return
+    if action == "cancel":
+        del context.user_data[_PICKER_KEY]
+        await query.edit_message_text("Выбор чата отменён.")
+        return
+    if choice is not None:
+        await _select_chat(update, context, menu, menu.choices[choice])
+        return
+
+    notice = None
+    if action == "refresh":
+        directory = _new_directory(menu.directory.client)
+        if directory is None or directory.session is not menu.directory.session:
+            await query.edit_message_text(_PICKER_EXPIRED)
+            return
+        menu.directory = directory
+        menu.offset = 0
+        menu.expires_at = time.monotonic() + _PICKER_TTL
+        notice = _PICKER_SNAPSHOT_ONLY if directory.marker is None else await directory.load_more()
+    elif action == "prev":
+        menu.offset = max(0, menu.offset - PAGE_SIZE)
+    elif action == "next":
+        next_offset = menu.offset + PAGE_SIZE
+        page_was_full = next_offset <= len(menu.directory.recipients)
+        if next_offset >= len(menu.directory.recipients):
+            notice = await menu.directory.load_more()
+        if page_was_full and next_offset < len(menu.directory.recipients):
+            menu.offset = next_offset
+
+    text, markup = await _picker_view(menu, notice)
+    if context.user_data.get(_PICKER_KEY) is menu:
+        if menu.directory.is_current:
+            await query.edit_message_text(text, reply_markup=markup)
+        else:
+            await query.edit_message_text(_PICKER_EXPIRED)
+
+
+async def _select_chat(update: Update, context: ContextTypes.DEFAULT_TYPE, menu: _ChatPicker,
+                       recipient: tuple[int, str]) -> None:
+    query = update.callback_query
+    target, label = recipient
+    user = update.effective_user
+    is_group = query.message.chat.type in (telegram.constants.ChatType.GROUP, telegram.constants.ChatType.SUPERGROUP)
+    addressee = f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>, ' if is_group else ""
+    instruction = _PICKER_PROMPT if is_group else _PICKER_PROMPT[0].upper() + _PICKER_PROMPT[1:]
+    prompt = await query.message.reply_text(
+        f"{addressee}{instruction}<b>{html.escape(label)}</b>.\n{_PICKER_PROMPT_FOOTER}",
+        parse_mode="HTML", reply_markup=ForceReply(selective=is_group), disable_notification=True,
+    )
+    if context.user_data.get(_PICKER_KEY) is not menu or not menu.directory.is_current:
+        return
+    del context.user_data[_PICKER_KEY]
+    _set_reply(
+        update, context, target, label,
+        _PickerReply(menu.directory.session, menu.owner_id, prompt.message_id, time.monotonic() + _PICKER_TTL),
+    )
+    await query.edit_message_reply_markup(reply_markup=None)
 
 
 async def _on_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -125,6 +320,8 @@ async def _on_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except ValueError:
         max_chat_id = chat_id_str
 
+    context.user_data.pop(_PICKER_KEY, None)
+    context.user_data.pop(_PICKER_REPLY_KEY, None)
     context.user_data[PENDING_REPLY_KEY] = max_chat_id
     context.user_data[_REPLY_ORIGIN_KEY] = (update.effective_chat.id, update.update_id)
 
@@ -145,6 +342,7 @@ async def _on_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def _on_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Cancel pending reply."""
     target, _ = _take_reply(context.user_data)
+    picker_cancelled = context.user_data.pop(_PICKER_KEY, None) is not None
     cancelled = sending = False
     groups = context.bot_data.get(_ALBUMS_KEY)
     if groups is not None and update.effective_chat is not None and update.effective_user is not None:
@@ -164,6 +362,8 @@ async def _on_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             text += " Уже начатую отправку альбома остановить нельзя."
     elif sending:
         text = "⚠️ Альбом уже отправляется. Остановить отправку нельзя."
+    elif picker_cancelled:
+        text = "❌ Выбор чата отменён."
     else:
         text = "Нет активного ответа для отмены."
     await update.message.reply_text(text, disable_notification=True)
@@ -196,6 +396,9 @@ def _extract_media(message) -> tuple[object, str] | None:
 
 async def _on_text_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Forward user's text as a reply to Max."""
+    if not _matches_reply_anchor(update, context):
+        return
+    picker = context.user_data.get(_PICKER_REPLY_KEY)
     max_chat_id, label = _take_reply(context.user_data)
     if max_chat_id is None:
         return
@@ -213,6 +416,11 @@ async def _on_text_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await update.message.reply_text(f"✅ Отправлено → <b>{safe_target}</b>", parse_mode="HTML", disable_notification=True)
         else:
             await update.message.reply_text("⚠️ Не удалось отправить сообщение в Max.", disable_notification=True)
+    except asyncio.CancelledError:
+        # The upstream client cancels RPC futures if the socket closes.
+        if picker is None or asyncio.current_task().cancelling():
+            raise
+        await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
     except Exception:
         log.exception("Failed to send reply to Max chat %s", max_chat_id)
         await update.message.reply_text("⚠️ Ошибка при отправке в Max.", disable_notification=True)
@@ -225,6 +433,9 @@ async def _on_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if update.message.media_group_id is not None:
         await _collect_album(update, context)
         return
+    if not _matches_reply_anchor(update, context):
+        return
+    picker = context.user_data.get(_PICKER_REPLY_KEY)
     max_chat_id, label = _take_reply(context.user_data)
     if max_chat_id is None:
         return
@@ -242,7 +453,14 @@ async def _on_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     text, elements = _with_sender_prefix(update.message, update.message.caption or "")
     try:
-        attach = await max_client.upload_file(await _download_media(obj), filename)
+        data = await _download_media(obj)
+        if picker is not None and max_client.album_session is not picker.session:
+            await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
+            return
+        attach = await max_client.upload_file(data, filename)
+        if picker is not None and max_client.album_session is not picker.session:
+            await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
+            return
         if not attach:
             await update.message.reply_text("⚠️ Не удалось загрузить файл в Max.", disable_notification=True)
             return
@@ -253,6 +471,11 @@ async def _on_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await update.message.reply_text(f"✅ Отправлено → <b>{safe_target}</b>", parse_mode="HTML", disable_notification=True)
         else:
             await update.message.reply_text("⚠️ Не удалось отправить сообщение в Max.", disable_notification=True)
+    except asyncio.CancelledError:
+        # The upstream client cancels RPC futures if the socket closes.
+        if picker is None or asyncio.current_task().cancelling():
+            raise
+        await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
     except Exception:
         log.exception("Failed to send file reply to Max chat %s", max_chat_id)
         await update.message.reply_text("⚠️ Ошибка при отправке файла в Max.", disable_notification=True)
@@ -295,7 +518,7 @@ async def _collect_album(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # Claim the selection once, before any await. Later Updates use only the album's target.
     origin = context.user_data.get(_REPLY_ORIGIN_KEY)
-    if context.user_data.get(PENDING_REPLY_KEY) is None or (
+    if not _matches_reply_anchor(update, context) or context.user_data.get(PENDING_REPLY_KEY) is None or (
         origin is not None and (origin[0] != chat.id or update.update_id <= origin[1])
     ):
         groups.remember(key)
@@ -432,6 +655,10 @@ def build_tg_app(token: str, max_client: MaxClient, allowed_chat_id: str,
     )
 
     app.add_handler(CallbackQueryHandler(_on_reply_button, pattern=r"^reply:"))
+    app.add_handler(CallbackQueryHandler(
+        _on_chat_picker_button, pattern=r"^chats:[0-9a-f]{16}:(?:prev|next|refresh|cancel|pick[0-9]{1,2})\Z",
+    ))
+    app.add_handler(CommandHandler("chats", _on_chats, filters=chat_filter))
     app.add_handler(CommandHandler("cancel", _on_cancel, filters=chat_filter))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & chat_filter, _on_text_reply))
     app.add_handler(MessageHandler(media_filter & chat_filter, _on_media_reply))

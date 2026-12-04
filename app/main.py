@@ -6,8 +6,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 
-from telegram import Update
-from telegram.error import BadRequest, NetworkError
+from telegram import Bot, BotCommand, Update
+from telegram.error import BadRequest, NetworkError, TelegramError
 
 from app.config import load_settings
 from app.max_listener import create_max_client
@@ -17,6 +17,18 @@ from app.tg_sender import TelegramSender
 threading.stack_size(524288)
 
 log = logging.getLogger("max2tg")
+
+
+async def _register_chat_picker_command(bot: Bot) -> None:
+    try:
+        async with asyncio.timeout(5):
+            commands = await bot.get_my_commands()
+            if any(command.command == "chats" for command in commands):
+                return
+            if not await bot.set_my_commands([*commands, BotCommand("chats", "Выбрать чат MAX")]):
+                log.warning("Telegram did not confirm /chats command registration")
+    except (TelegramError, TimeoutError) as error:
+        log.warning("Could not register /chats in Telegram (%s)", type(error).__name__)
 
 
 def _log_polling_error(error: Exception) -> None:
@@ -116,6 +128,7 @@ async def main():
                               proxy_url=settings.tg_proxy, read_timeout=settings.tg_read_timeout, write_timeout=settings.tg_write_timeout,
                               base_url=settings.tg_base_url)
         await tg_app.initialize()
+        await _register_chat_picker_command(tg_app.bot)
         await tg_app.start()
         await tg_app.updater.start_polling(
             drop_pending_updates=True,
