@@ -10,6 +10,7 @@ from app.max_client import ChatPickerSnapshot, MaxClient, OpCode, normalize_cont
 from app.resolver import ContactResolver
 
 PAGE_SIZE = 8
+_FIRST_PAGE_MARKER = (1 << 63) - 1
 _MAX_RPC_PAGES = 30
 _ALLOWED_TYPES = {"DIALOG", "CHAT", "GROUP_CHAT"}
 
@@ -27,15 +28,19 @@ class Recipient:
 
 
 class ChatDirectory:
-    def __init__(self, client: MaxClient, session: object, snapshot: ChatPickerSnapshot):
+    def __init__(self, client: MaxClient, session: object, snapshot: ChatPickerSnapshot, *, from_login: bool = True):
         self.client = client
         self.session = session
         self.own_id = snapshot.own_id
         self.marker = snapshot.marker
+        self.from_login = from_login
         self.used_markers: set[int] = set()
         self.recipients: dict[int, Recipient] = {}
         self.names: dict[int, str] = {}
+        self._seen_chat_ids: set[int] = set()
         self._add(snapshot.chats)
+        # The first server record for an ID supersedes any LOGIN entry.
+        self._seen_chat_ids.clear()
 
     @property
     def is_current(self) -> bool:
@@ -43,11 +48,15 @@ class ChatDirectory:
 
     def _add(self, chats: list | tuple) -> None:
         for chat in chats:
-            if not isinstance(chat, dict) or chat.get("status") != "ACTIVE":
+            if not isinstance(chat, dict):
                 continue
-            kind = chat.get("type")
             chat_id = normalize_contact_id(chat.get("id"))
-            if not isinstance(kind, str) or kind not in _ALLOWED_TYPES or chat_id is None or chat_id in self.recipients:
+            if chat_id is None or chat_id in self._seen_chat_ids:
+                continue
+            self._seen_chat_ids.add(chat_id)
+            kind = chat.get("type")
+            if chat.get("status") != "ACTIVE" or not isinstance(kind, str) or kind not in _ALLOWED_TYPES:
+                self.recipients.pop(chat_id, None)
                 continue
             title = _label_text(chat.get("title"))
             peer_id = None
@@ -58,34 +67,45 @@ class ChatDirectory:
                     peer_id = (ids - {self.own_id}).pop()
             self.recipients[chat_id] = Recipient(chat_id, kind, title, peer_id)
 
+    async def load_first_page(self) -> tuple["ChatDirectory | None", str | None]:
+        directory = ChatDirectory(self.client, self.session, ChatPickerSnapshot(self.own_id, (), None), from_login=False)
+        loaded, notice = await directory._load_page(_FIRST_PAGE_MARKER)
+        return (directory if loaded else None), notice
+
     async def load_more(self) -> str | None:
         marker = self.marker
-        if marker is None or not self.is_current:
+        if marker is None:
             return None
+        _, notice = await self._load_page(marker)
+        return notice
+
+    async def _load_page(self, marker: int) -> tuple[bool, str | None]:
+        if not self.is_current:
+            return False, None
         try:
             response = await self.client.fetch_chats_page(marker)
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
-            return
+            response = {}
         except (ClientError, OSError, RuntimeError):
             response = {}
         if not self.is_current:
-            return None
-        chats = response.get("chats")
+            return False, None
+        chats = response.get("chats") if isinstance(response, dict) else None
         if not isinstance(chats, list):
-            return "Не удалось загрузить страницу MAX. Попробуйте ещё раз."
+            return False, "Не удалось загрузить страницу MAX. Попробуйте ещё раз."
         self._add(chats)
         self.used_markers.add(marker)
         self.marker = None
         next_marker = response.get("marker")
         if type(next_marker) is int and next_marker <= 0:
-            return None
+            return True, None
         if (type(next_marker) is not int or next_marker >= (1 << 63)
                 or next_marker in self.used_markers or len(self.used_markers) >= _MAX_RPC_PAGES):
-            return "Доступна только часть списка MAX."
+            return True, "Доступна только часть списка MAX."
         self.marker = next_marker
-        return None
+        return True, None
 
     async def page(self, offset: int) -> list[tuple[int, str]]:
         recipients = list(self.recipients.values())[offset:offset + PAGE_SIZE]

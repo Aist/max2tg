@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 
 from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -34,7 +35,8 @@ _PICKER_TTL = 300
 _PICKER_PROMPT = "ответьте на это сообщение, чтобы отправить в MAX → "
 _PICKER_PROMPT_FOOTER = "Для отмены используйте /cancel."
 _PICKER_EXPIRED = "Этот список устарел. Откройте /chats ещё раз."
-_PICKER_SNAPSHOT_ONLY = "Показаны чаты из начальной загрузки MAX."
+_PICKER_BUSY = "Список обновляется. Попробуйте ещё раз."
+_PICKER_SNAPSHOT_ONLY = "Список может содержать устаревшие чаты из начальной загрузки MAX."
 _MAX_UNAVAILABLE = "⚠️ Max клиент не подключён."
 _ALBUMS_KEY = "tg_albums"
 _ALBUM_IDLE_SECONDS = 1.5
@@ -57,6 +59,12 @@ class _ChatPicker:
     nonce: str = ""
     offset: int = 0
     choices: list[tuple[int, str]] = field(default_factory=list)
+    task: asyncio.Task | None = field(default=None, repr=False)
+    publishing: bool = False
+
+    @property
+    def busy(self) -> bool:
+        return self.task is not None and not self.task.done()
 
 
 @dataclass(frozen=True)
@@ -165,19 +173,44 @@ def _matches_reply_anchor(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             and update.update_id > selected_at)
 
 
-def _new_directory(client: MaxClient | None) -> ChatDirectory | None:
+def _login_directory(client: MaxClient | None) -> ChatDirectory | None:
     if client is not None and (session := client.album_session) is not None:
         if (snapshot := client.chat_picker_snapshot) is not None:
             return ChatDirectory(client, session, snapshot)
     return None
 
 
-async def _picker_view(menu: _ChatPicker, notice: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
-    menu.choices = await menu.directory.page(menu.offset)
-    menu.nonce = secrets.token_hex(8)
-    prefix = f"chats:{menu.nonce}:"
+def _is_current_directory(context: ContextTypes.DEFAULT_TYPE, directory: ChatDirectory) -> bool:
+    return context.bot_data.get("max_client") is directory.client and directory.is_current
+
+
+def _discard_picker(user_data) -> _ChatPicker | None:
+    menu = user_data.pop(_PICKER_KEY, None)
+    # Finish an in-flight Telegram edit before replacing that keyboard.
+    if menu is not None and not menu.publishing:
+        task = menu.task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+    return menu
+
+
+def _start_picker_task(update: Update, context: ContextTypes.DEFAULT_TYPE, menu: _ChatPicker, work) -> None:
+    def clear_task(task):
+        if menu.task is task:
+            menu.task = None
+
+    menu.task = context.application.create_task(work, update=update)
+    menu.task.add_done_callback(clear_task)
+
+
+async def _picker_view(
+    menu: _ChatPicker, notice: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup, str, list[tuple[int, str]]]:
+    choices = await menu.directory.page(menu.offset)
+    nonce = secrets.token_hex(8)
+    prefix = f"chats:{nonce}:"
     rows = [[InlineKeyboardButton(label, callback_data=f"{prefix}pick{index}")]
-            for index, (_, label) in enumerate(menu.choices)]
+            for index, (_, label) in enumerate(choices)]
     navigation = []
     if menu.offset:
         navigation.append(InlineKeyboardButton("Назад", callback_data=f"{prefix}prev"))
@@ -189,10 +222,12 @@ async def _picker_view(menu: _ChatPicker, notice: str | None = None) -> tuple[st
         InlineKeyboardButton("Обновить", callback_data=f"{prefix}refresh"),
         InlineKeyboardButton("Отмена", callback_data=f"{prefix}cancel"),
     ])
-    text = "Кому отправить сообщение в MAX?" if menu.choices else "На этой странице нет доступных диалогов и групп."
+    text = "Кому отправить сообщение в MAX?" if choices else "На этой странице нет доступных диалогов и групп."
     if notice:
         text += f"\n{notice}"
-    return text, InlineKeyboardMarkup(rows)
+    if menu.directory.from_login:
+        text += f"\n{_PICKER_SNAPSHOT_ONLY}"
+    return text, InlineKeyboardMarkup(rows), nonce, choices
 
 
 async def _on_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -200,17 +235,52 @@ async def _on_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if message is None or user is None or message.chat_id != context.bot_data.get(_ALLOWED_CHAT_ID_KEY):
         return
     _take_reply(context.user_data)
-    context.user_data.pop(_PICKER_KEY, None)
-    directory = _new_directory(context.bot_data.get("max_client"))
+    _discard_picker(context.user_data)
+    directory = _login_directory(context.bot_data.get("max_client"))
     if directory is None:
         await message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
         return
     menu = _ChatPicker(directory, user.id, message.chat_id, time.monotonic() + _PICKER_TTL)
     context.user_data[_PICKER_KEY] = menu
-    text, markup = await _picker_view(menu, _PICKER_SNAPSHOT_ONLY if directory.marker is None else None)
-    if context.user_data.get(_PICKER_KEY) is menu and directory.is_current:
-        sent = await message.reply_text(text, reply_markup=markup, disable_notification=True)
-        menu.message_id = sent.message_id
+    _start_picker_task(update, context, menu, _publish_new_picker(message, context, menu))
+
+
+async def _can_open_picker(message: Message, context: ContextTypes.DEFAULT_TYPE, menu: _ChatPicker) -> bool:
+    if context.user_data.get(_PICKER_KEY) is not menu:
+        return False
+    if _is_current_directory(context, menu.directory):
+        return True
+    del context.user_data[_PICKER_KEY]
+    await message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
+    return False
+
+
+async def _publish_new_picker(message: Message, context: ContextTypes.DEFAULT_TYPE, menu: _ChatPicker) -> None:
+    if not await _can_open_picker(message, context, menu):
+        return
+    fresh, notice = await menu.directory.load_first_page()
+    if not await _can_open_picker(message, context, menu):
+        return
+    if fresh is not None:
+        menu.directory = fresh
+    menu.expires_at = time.monotonic() + _PICKER_TTL
+    text, markup, nonce, choices = await _picker_view(menu, notice)
+    if await _can_open_picker(message, context, menu):
+        menu.publishing = True
+        try:
+            sent = await message.reply_text(text, reply_markup=markup, disable_notification=True)
+            if context.user_data.get(_PICKER_KEY) is menu:
+                if _is_current_directory(context, menu.directory):
+                    menu.message_id = sent.message_id
+                    menu.nonce, menu.choices = nonce, choices
+                else:
+                    del context.user_data[_PICKER_KEY]
+        except TelegramError:
+            if context.user_data.get(_PICKER_KEY) is menu:
+                del context.user_data[_PICKER_KEY]
+            raise
+        finally:
+            menu.publishing = False
 
 
 async def _on_chat_picker_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -221,57 +291,135 @@ async def _on_chat_picker_button(update: Update, context: ContextTypes.DEFAULT_T
     if (menu is None or not isinstance(message, Message) or user is None
             or user.id != menu.owner_id or message.chat_id != menu.chat_id
             or message.chat_id != context.bot_data.get(_ALLOWED_CHAT_ID_KEY)
-            or message.message_id != menu.message_id or not nonce or nonce != menu.nonce
-            or time.monotonic() >= menu.expires_at or not menu.directory.is_current
-            or context.bot_data.get("max_client") is not menu.directory.client):
+            or message.message_id != menu.message_id or not nonce
+            or time.monotonic() >= menu.expires_at):
         await query.answer(_PICKER_EXPIRED)
         return
+    if nonce != menu.nonce:
+        await query.answer(_PICKER_BUSY if menu.publishing else _PICKER_EXPIRED)
+        return
 
+    if action == "cancel":
+        _discard_picker(context.user_data)
+        await query.answer()
+        if context.application.running:
+            context.application.create_task(_publish_picker_cancellation(query, menu), update=update)
+        return
+    if not _is_current_directory(context, menu.directory):
+        _discard_picker(context.user_data)
+        await query.answer(_PICKER_EXPIRED)
+        return
+    if menu.busy:
+        await query.answer(_PICKER_BUSY)
+        return
     choice = int(action[4:]) if action.startswith("pick") else None
     if choice is not None and choice >= len(menu.choices):
         await query.answer(_PICKER_EXPIRED)
         return
-    menu.nonce = ""
     await query.answer()
     if context.user_data.get(_PICKER_KEY) is not menu:
         return
-    if not menu.directory.is_current:
-        await query.edit_message_text(_PICKER_EXPIRED)
-        return
-    if action == "cancel":
+    if not _is_current_directory(context, menu.directory):
         del context.user_data[_PICKER_KEY]
-        await query.edit_message_text("Выбор чата отменён.")
+        await query.edit_message_text(_PICKER_EXPIRED)
         return
     if choice is not None:
         await _select_chat(update, context, menu, menu.choices[choice])
         return
 
+    _start_picker_task(update, context, menu, _navigate_picker(query, context, menu, action))
+
+
+async def _publish_picker_cancellation(query, menu: _ChatPicker) -> None:
+    if menu.busy:
+        await asyncio.gather(menu.task, return_exceptions=True)
+    await query.edit_message_text("Выбор чата отменён.")
+
+
+async def _next_picker_page(menu: _ChatPicker) -> str | None:
+    recipients = menu.directory.recipients
+    next_offset = menu.offset + PAGE_SIZE
+    if next_offset < len(recipients):
+        menu.offset = next_offset
+        return None
+
+    previous_ids = tuple(recipients)
+    notice = await menu.directory.load_more()
+    # Unseen chats can shift left when a server page removes entries from LOGIN.
+    boundary = sum(chat_id in recipients for chat_id in previous_ids[:next_offset])
+    if next_offset <= len(previous_ids) and boundary < len(recipients):
+        menu.offset = boundary
+    else:
+        start = sum(chat_id in recipients for chat_id in previous_ids[:menu.offset])
+        menu.offset = start if start < len(recipients) else max(0, len(recipients) - 1) // PAGE_SIZE * PAGE_SIZE
+    return notice
+
+
+async def _navigate_picker(query, context: ContextTypes.DEFAULT_TYPE, menu: _ChatPicker, action: str) -> None:
+    if context.user_data.get(_PICKER_KEY) is not menu:
+        return
+    if not _is_current_directory(context, menu.directory):
+        del context.user_data[_PICKER_KEY]
+        await query.edit_message_text(_PICKER_EXPIRED)
+        return
     notice = None
     if action == "refresh":
-        directory = _new_directory(menu.directory.client)
-        if directory is None or directory.session is not menu.directory.session:
-            await query.edit_message_text(_PICKER_EXPIRED)
+        directory, notice = await menu.directory.load_first_page()
+        if context.user_data.get(_PICKER_KEY) is not menu:
             return
-        menu.directory = directory
-        menu.offset = 0
-        menu.expires_at = time.monotonic() + _PICKER_TTL
-        notice = _PICKER_SNAPSHOT_ONLY if directory.marker is None else await directory.load_more()
+        if _is_current_directory(context, menu.directory):
+            if directory is not None:
+                menu.directory = directory
+                menu.offset = 0
+            menu.expires_at = time.monotonic() + _PICKER_TTL
     elif action == "prev":
         menu.offset = max(0, menu.offset - PAGE_SIZE)
     elif action == "next":
-        next_offset = menu.offset + PAGE_SIZE
-        page_was_full = next_offset <= len(menu.directory.recipients)
-        if next_offset >= len(menu.directory.recipients):
-            notice = await menu.directory.load_more()
-        if page_was_full and next_offset < len(menu.directory.recipients):
-            menu.offset = next_offset
+        notice = await _next_picker_page(menu)
 
-    text, markup = await _picker_view(menu, notice)
-    if context.user_data.get(_PICKER_KEY) is menu:
-        if menu.directory.is_current:
+    if context.user_data.get(_PICKER_KEY) is not menu:
+        return
+    if _is_current_directory(context, menu.directory):
+        text, markup, nonce, choices = await _picker_view(menu, notice)
+        if context.user_data.get(_PICKER_KEY) is not menu:
+            return
+        if _is_current_directory(context, menu.directory):
+            menu.publishing = True
+            try:
+                published = await _edit_picker_view(query, context, menu, text, markup)
+                if context.user_data.get(_PICKER_KEY) is menu:
+                    if published and _is_current_directory(context, menu.directory):
+                        menu.nonce, menu.choices = nonce, choices
+                    else:
+                        del context.user_data[_PICKER_KEY]
+                        await query.message.reply_text(_PICKER_EXPIRED, disable_notification=True)
+            finally:
+                menu.publishing = False
+            return
+    del context.user_data[_PICKER_KEY]
+    await query.edit_message_text(_PICKER_EXPIRED)
+
+
+async def _edit_picker_view(query, context: ContextTypes.DEFAULT_TYPE, menu: _ChatPicker,
+                            text: str, markup: InlineKeyboardMarkup) -> bool:
+    for _ in range(2):
+        if context.user_data.get(_PICKER_KEY) is not menu:
+            break
+        if not _is_current_directory(context, menu.directory):
+            break
+        try:
             await query.edit_message_text(text, reply_markup=markup)
+        except BadRequest as error:
+            if str(error).lower().startswith("message is not modified"):
+                return True
+            break
+        except NetworkError:
+            continue
+        except TelegramError:
+            break
         else:
-            await query.edit_message_text(_PICKER_EXPIRED)
+            return True
+    return False
 
 
 async def _select_chat(update: Update, context: ContextTypes.DEFAULT_TYPE, menu: _ChatPicker,
@@ -320,7 +468,7 @@ async def _on_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except ValueError:
         max_chat_id = chat_id_str
 
-    context.user_data.pop(_PICKER_KEY, None)
+    _discard_picker(context.user_data)
     context.user_data.pop(_PICKER_REPLY_KEY, None)
     context.user_data[PENDING_REPLY_KEY] = max_chat_id
     context.user_data[_REPLY_ORIGIN_KEY] = (update.effective_chat.id, update.update_id)
@@ -342,7 +490,7 @@ async def _on_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def _on_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Cancel pending reply."""
     target, _ = _take_reply(context.user_data)
-    picker_cancelled = context.user_data.pop(_PICKER_KEY, None) is not None
+    picker_cancelled = _discard_picker(context.user_data) is not None
     cancelled = sending = False
     groups = context.bot_data.get(_ALBUMS_KEY)
     if groups is not None and update.effective_chat is not None and update.effective_user is not None:
