@@ -240,6 +240,7 @@ class OpCode(IntEnum):
     CONTACT_PRESENCE = 35
     CHAT_GET = 48
     GET_MESSAGES = 49
+    CHATS_LIST = 53
     SEND_MESSAGE = 64
     EDIT_MESSAGE = 67
     PHOTO_UPLOAD = 80
@@ -264,6 +265,25 @@ class MaxMessage:
     update_time: Any = None
 
 
+@dataclass(frozen=True)
+class ChatPickerSnapshot:
+    own_id: int | None
+    chats: tuple[dict, ...]
+    marker: int | None
+
+    @classmethod
+    def from_login(cls, own_id: Any, payload: dict) -> "ChatPickerSnapshot":
+        chats = payload.get("chats")
+        marker = payload.get("chatMarker")
+        fields = ("id", "type", "status", "title", "participants")
+        records = [chat for chat in chats if isinstance(chat, dict)] if isinstance(chats, list) else []
+        return cls(
+            normalize_contact_id(own_id),
+            tuple({field: chat[field] for field in fields if field in chat} for chat in records),
+            marker if type(marker) is int and 0 < marker < (1 << 63) else None,
+        )
+
+
 class MaxClient:
     WS_URL = "wss://api.oneme.ru/websocket"
     HEARTBEAT_SEC = 30
@@ -280,6 +300,7 @@ class MaxClient:
         self.proxy_url = proxy_url
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._album_session: tuple[aiohttp.ClientWebSocketResponse] | None = None
+        self.chat_picker_snapshot: ChatPickerSnapshot | None = None
         self._photo_send_seqs: set[int] = set()
         self._seq = 0
         self._my_id = None
@@ -288,7 +309,7 @@ class MaxClient:
         self._heartbeat_task: asyncio.Task | None = None
         self._session: aiohttp.ClientSession | None = None
         self._dispatch_counter = 0
-        self._pending: dict[int, asyncio.Future] = {}
+        self._pending: dict[int | tuple[int, OpCode], asyncio.Future] = {}
         # fileId (as str) → future resolved when NOTIF_ATTACH says it is processed
         self._attach_waiters: dict[str, asyncio.Future] = {}
         # Sent in the hello packet; the web client generates one per page load.
@@ -326,6 +347,11 @@ class MaxClient:
             return session
         return None
 
+    @staticmethod
+    def _pending_key(opcode: int, seq: int) -> int | tuple[int, OpCode]:
+        # Chat list responses must never consume a different RPC using the same sequence.
+        return (seq, OpCode.CHATS_LIST) if opcode == OpCode.CHATS_LIST else seq
+
     async def _send(self, opcode: int, payload: dict, *, pending: asyncio.Future | None = None) -> int:
         ws = self._ws
         if not ws or ws.closed:
@@ -341,17 +367,18 @@ class MaxClient:
         if photo_send:
             self._photo_send_seqs.add(seq)
             log.debug(">>> SEND photo album op=%d seq=%d", opcode, seq)
-        else:
+        elif opcode != OpCode.CHATS_LIST:
             payload_preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
             log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, self._mask_sensitive(payload_preview[:800]))
         # Register before the write can yield to the reader. Keep cleanup tied to this future.
+        key = self._pending_key(opcode, seq)
         if pending is not None:
-            self._pending[seq] = pending
+            self._pending[key] = pending
         try:
             await ws.send_bytes(frame)
         except (Exception, asyncio.CancelledError):
-            if pending is not None and self._pending.get(seq) is pending:
-                self._pending.pop(seq)
+            if pending is not None and self._pending.get(key) is pending:
+                self._pending.pop(key)
             raise
         return seq
 
@@ -362,6 +389,7 @@ class MaxClient:
             return {}
         fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
         seq = await self._send(opcode, payload, pending=fut)
+        key = self._pending_key(opcode, seq)
         try:
             if self._ws is not ws or ws.closed:
                 return {}
@@ -370,8 +398,11 @@ class MaxClient:
             log.warning("cmd timeout: op=%d seq=%d", opcode, seq)
             return {}
         finally:
-            if self._pending.get(seq) is fut:
-                self._pending.pop(seq)
+            if self._pending.get(key) is fut:
+                self._pending.pop(key)
+
+    async def fetch_chats_page(self, marker: int) -> dict:
+        return await self.cmd(OpCode.CHATS_LIST, {"marker": marker, "count": 10})
 
     async def _heartbeat_loop(self):
         while True:
@@ -440,6 +471,7 @@ class MaxClient:
 
                 finally:
                     self._album_session = None
+                    self.chat_picker_snapshot = None
                     self._photo_send_seqs.clear()
                     if self._heartbeat_task:
                         self._heartbeat_task.cancel()
@@ -491,6 +523,13 @@ class MaxClient:
         seq = data.get("seq")
         payload = data.get("payload", {})
 
+        if op == OpCode.CHATS_LIST:
+            if cmd in (1, 3):
+                fut = self._pending.pop(self._pending_key(op, seq), None)
+                if fut is not None and not fut.done():
+                    fut.set_result(payload if cmd == 1 else {})
+            return
+
         if cmd == 3 and (op == OpCode.PHOTO_UPLOAD
                          or (op == OpCode.SEND_MESSAGE and seq in self._photo_send_seqs)):
             fut = self._pending.pop(seq, None)
@@ -534,6 +573,7 @@ class MaxClient:
             elif op == OpCode.AUTH_SNAPSHOT and cmd == 1:
                 self._my_id = payload.get("profile", {}).get("contact", {}).get("id")
                 self._album_session = (self._ws,) if self._my_id is not None and self._ws is not None else None
+                self.chat_picker_snapshot = ChatPickerSnapshot.from_login(self._my_id, payload)
                 log.info("Authorized! my_id=%s", self._my_id)
                 if self.debug:
                     self._dump_json("snapshot.json", payload)

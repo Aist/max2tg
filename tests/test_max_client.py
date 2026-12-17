@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from app.max_client import (
     APP_VERSION,
+    ChatPickerSnapshot,
     MaxClient,
     MaxMessage,
     OpCode,
@@ -66,6 +67,72 @@ class _FakeClientSession:
     def ws_connect(self, *args, **kwargs):
         self.ws_connect_calls += 1
         return self.ws
+
+
+@pytest.mark.parametrize("reply_cmd", [1, 3])
+async def test_chats_list_uses_server_cursor_and_does_not_claim_another_rpc(reply_cmd, caplog):
+    client = _make_client()
+    client._ws = _FakeWebSocket([])
+    cursor = 2**60 + 7
+    page = {"chats": [{"id": -123, "title": "private title"}], "marker": 0}
+    other_rpc = asyncio.get_running_loop().create_future()
+
+    async def respond(frame):
+        request = decode_frame(frame)
+        assert request == {"cmd": 0, "opcode": 53, "seq": 0, "payload": {"marker": cursor, "count": 10}}
+        key = (request["seq"], OpCode.CHATS_LIST)
+        assert key in client._pending
+        # A response for another opcode does not match the chat-list request.
+        await client._handle({"opcode": OpCode.CONTACT_GET, "seq": 0, "cmd": 1, "payload": {"other": True}})
+        assert not client._pending[key].done()
+        client._pending[0] = other_rpc
+        await client._handle({"opcode": 53, "seq": 0, "cmd": reply_cmd, "payload": page})
+        assert not other_rpc.done()
+        await client._handle({"opcode": OpCode.CONTACT_GET, "seq": 0, "cmd": 1, "payload": {"contacts": []}})
+
+    client._ws.send_bytes = respond
+    with caplog.at_level(logging.DEBUG, logger="app.max_client"):
+        assert await client.fetch_chats_page(cursor) == (page if reply_cmd == 1 else {})
+    assert await other_rpc == {"contacts": []}
+    assert not client._pending
+    assert str(cursor) not in caplog.text and "private title" not in caplog.text
+
+
+async def test_picker_snapshot_uses_login_metadata_and_is_cleared_on_disconnect():
+    client = _make_client()
+    chat = {"id": -42, "type": "CHAT", "status": "ACTIVE", "title": "Test", "lastMessage": {"text": "private"}}
+    payload = {"profile": {"contact": {"id": 9}}, "chatMarker": 100, "chats": [chat]}
+    login = SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=encode_frame(1, 1, OpCode.AUTH_SNAPSHOT, payload))
+    login_processed = asyncio.Event()
+
+    class LoginSocket(_FakeWebSocket):
+        async def __anext__(self):
+            if self.index == len(self.messages):
+                await login_processed.wait()
+            return await super().__anext__()
+
+    ws = LoginSocket([login])
+
+    @client.on_ready
+    async def ready(snapshot):
+        assert client.album_session is not None
+        assert client.chat_picker_snapshot == ChatPickerSnapshot(
+            9, ({"id": -42, "type": "CHAT", "status": "ACTIVE", "title": "Test"},), 100,
+        )
+        assert snapshot == payload
+        login_processed.set()
+
+    @client.on_disconnect
+    async def disconnected():
+        assert client.chat_picker_snapshot is None
+        assert client.album_session is None
+        raise asyncio.CancelledError
+
+    with patch("app.max_client.aiohttp.ClientSession", return_value=_FakeClientSession(ws)):
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(client.run(), timeout=1)
+    # Authentication alone does not load more chats or fetch history.
+    assert [decode_frame(frame)["opcode"] for frame in ws.sent] == [OpCode.HANDSHAKE]
 
 
 # ---------------------------------------------------------------------------

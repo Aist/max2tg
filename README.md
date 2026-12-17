@@ -238,6 +238,12 @@ Max (WebSocket) ──→ max2tg ──→ [SOCKS5 proxy] ──→ Telegram Bot
 
 **Фотоальбомы Telegram → Max.** После нажатия «Ответить» можно отправить альбом из 2–10 фотографий с сохранением порядка и подписей. Смешанные альбомы с видео или документами не поддерживаются.
 
+### Отправка через `/chats`
+
+1. Установите `REPLY_ENABLED=true`. При запуске бот сам добавляет `/chats` в меню команд Telegram. Команду также можно ввести вручную.
+2. В настроенном Telegram-чате откройте `/chats`, выберите существующий диалог или группу MAX. Для навигации используйте «Назад» и «Дальше», для повторной загрузки списка — «Обновить».
+3. Ответьте на приглашение бота текстом, вложением или фотоальбомом. Выбор действует на одну отправку. Для отмены используйте `/cancel`.
+
 ## Приватность и логи
 
 Логи и отладочные дампы содержат вашу переписку — учитывайте это, прежде чем куда-то их отправлять.
@@ -526,6 +532,12 @@ Max (WebSocket) ──→ max2tg ──→ [SOCKS5 proxy] ──→ Telegram Bot
 3. If `REPLY_ENABLED=true`, each message includes a "Reply" button — press it and send back either text or an attachment (photo, document, video, voice or audio) to the corresponding Max chat. A file's caption is forwarded as the message text. Telegram caps bot file downloads at 20 MB, so larger attachments cannot be forwarded
 
 **Telegram photo albums → Max.** After pressing "Reply", you can send an album of 2–10 photos, preserving their order and captions. Mixed albums containing videos or documents are not supported.
+
+### Sending with `/chats`
+
+1. Set `REPLY_ENABLED=true`. On startup, the bot adds `/chats` to the Telegram command menu. You can also type the command directly.
+2. In the configured Telegram chat, open `/chats` and choose an existing MAX conversation or group. Use **Back** («Назад») and **Next** («Дальше») to browse, or **Refresh** («Обновить») to reload the list.
+3. Reply to the bot's prompt with text, an attachment, or a photo album. The selection applies to one send. Use `/cancel` to clear it.
 
 ## Privacy and logs
 
