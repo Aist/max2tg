@@ -9,7 +9,7 @@ import pytest
 
 from app.max_client import MaxClient, OpCode, decode_frame
 
-from app.max_listener import _human_size, _guess_media_kind, _send_attach, create_max_client
+from app.max_listener import _human_size, _guess_media_kind, _send_attach, _send_photo_album, create_max_client
 
 
 # ---------------------------------------------------------------------------
@@ -560,6 +560,139 @@ async def test_reply_uses_link_sender_when_inner_sender_is_missing():
         "💬 <b>Канал</b>\n↩ <b>Ответ на Алиса</b>\n<blockquote>цитата\n</blockquote>текст",
         reply_markup=None,
     )
+
+
+# ---------------------------------------------------------------------------
+# _send_photo_album — media group handling
+# ---------------------------------------------------------------------------
+
+class TestSendPhotoAlbum:
+    """Tests for sending multiple PHOTO attachments as a Telegram album."""
+
+    def _make_client(self):
+        client = MagicMock()
+        client.download_file = AsyncMock(return_value=b"photo-bytes")
+        return client
+
+    def _make_sender(self, album_ok=True):
+        sender = MagicMock()
+        sender.send_photo_album = AsyncMock(return_value=album_ok)
+        sender.send_photo = AsyncMock()
+        sender.send = AsyncMock()
+        return sender
+
+    @pytest.mark.asyncio
+    async def test_album_sent_as_single_media_group(self):
+        client = self._make_client()
+        sender = self._make_sender()
+        attaches = [{"_type": "PHOTO", "url": f"https://example.invalid/p{i}"} for i in range(3)]
+
+        assert await _send_photo_album(attaches, "hdr", "cap", client, sender) is True
+
+        sender.send_photo_album.assert_awaited_once_with(
+            [b"photo-bytes"] * 3, caption="hdr\ncap", reply_markup=None,
+        )
+        sender.send_photo.assert_not_called()
+        sender.send.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_failed_downloads_reported_after_album(self):
+        client = self._make_client()
+
+        async def download_file(url, omit_origin=False):
+            return None if url.endswith("p1") else b"photo-bytes"
+
+        client.download_file = AsyncMock(side_effect=download_file)
+        sender = self._make_sender()
+        attaches = [{"_type": "PHOTO", "url": f"https://example.invalid/p{i}"} for i in range(3)]
+
+        assert await _send_photo_album(attaches, "hdr", "cap", client, sender) is True
+
+        sender.send_photo_album.assert_awaited_once_with(
+            [b"photo-bytes", b"photo-bytes"], caption="hdr\ncap", reply_markup=None,
+        )
+        sender.send.assert_awaited_once()
+        assert "1 фото альбома" in sender.send.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_album_failure_falls_back(self):
+        client = self._make_client()
+        sender = self._make_sender(album_ok=False)
+        attaches = [{"_type": "PHOTO", "url": f"https://example.invalid/p{i}"} for i in range(2)]
+
+        assert await _send_photo_album(attaches, "hdr", "cap", client, sender) is False
+
+    @pytest.mark.asyncio
+    async def test_all_downloads_failed_returns_false(self):
+        client = self._make_client()
+        client.download_file = AsyncMock(return_value=None)
+        sender = self._make_sender()
+        attaches = [{"_type": "PHOTO", "url": "https://example.invalid/p0"}] * 2
+
+        assert await _send_photo_album(attaches, "hdr", "cap", client, sender) is False
+        sender.send_photo_album.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_single_photo_or_mixed_types_not_an_album(self):
+        client = self._make_client()
+        sender = self._make_sender()
+
+        assert await _send_photo_album(
+            [{"_type": "PHOTO", "url": "u"}], "hdr", "cap", client, sender) is False
+        assert await _send_photo_album(
+            [{"_type": "PHOTO", "url": "u"}, {"_type": "FILE", "name": "f"}],
+            "hdr", "cap", client, sender) is False
+
+        sender.send_photo_album.assert_not_called()
+
+
+async def _deliver_message(attaches, text=""):
+    sender = AsyncMock()
+    client = create_max_client("dummy-token", "fixture-device", sender)
+    client._ws = MagicMock(closed=False, send_bytes=AsyncMock())
+    client.download_file = AsyncMock(return_value=b"fixture photo")
+    await client._on_ready_cb({"chats": [{"id": -8, "title": "Канал"}]})
+    sender.send_photo_album = AsyncMock(return_value=True)
+    sender.send_photo = AsyncMock()
+    sender.send.reset_mock()
+
+    parsed = client._parse_message({"chatId": -8, "message": {
+        "id": 10, "sender": None, "text": text, "attaches": attaches,
+    }})
+    assert parsed is not None
+    await client._on_message_cb(parsed)
+    return sender
+
+
+async def test_multiple_photos_delivered_as_album():
+    sender = await _deliver_message(
+        [{"_type": "PHOTO", "url": f"https://example.invalid/p{i}"} for i in range(3)],
+        text="текст",
+    )
+
+    sender.send_photo_album.assert_awaited_once()
+    kwargs = sender.send_photo_album.await_args.kwargs
+    assert len(sender.send_photo_album.await_args.args[0]) == 3
+    assert kwargs["caption"].endswith("текст")
+    sender.send_photo.assert_not_called()
+    sender.send.assert_not_called()
+
+
+async def test_single_photo_still_sent_individually():
+    sender = await _deliver_message([{"_type": "PHOTO", "url": "https://example.invalid/p0"}])
+
+    sender.send_photo_album.assert_not_called()
+    sender.send_photo.assert_awaited_once()
+
+
+async def test_mixed_attach_types_not_grouped():
+    sender = await _deliver_message([
+        {"_type": "PHOTO", "url": "https://example.invalid/p0"},
+        {"_type": "FILE", "name": "doc.pdf", "size": 10},
+    ])
+
+    sender.send_photo_album.assert_not_called()
+    sender.send_photo.assert_awaited_once()
 
 
 def _queue_contact_reply(client, reply):

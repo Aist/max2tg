@@ -222,6 +222,47 @@ async def _send_attach(
     return True
 
 
+async def _send_photo_album(
+    attaches: list[dict],
+    header_text: str,
+    extra: str,
+    client: MaxClient,
+    sender: TelegramSender,
+    kb=None,
+) -> bool:
+    """Send the attaches as one Telegram album (2+ photos, nothing else).
+
+    `extra` is the reply quote and/or message text appended under the header.
+    Returns True when the album was handled; the caller then skips per-attach sending."""
+    if len(attaches) < 2 or any(a.get("_type") != "PHOTO" for a in attaches):
+        return False
+    caption = f"{header_text}\n{extra}" if extra else header_text
+
+    photos: list[bytes] = []
+    failed = 0
+    for attach in attaches:
+        url = _extract_photo_url(attach)
+        data = await client.download_file(url) if url else None
+        if not data:
+            log.warning("Album photo failed to download: %s", safe_url(url))
+            failed += 1
+            continue
+        photos.append(data)
+
+    if not photos:
+        return False
+    if await sender.send_photo_album(photos, caption=caption, reply_markup=kb):
+        if failed:
+            await sender.send(
+                f"{header_text}\n<i>[{failed} фото альбома — не удалось загрузить]</i>",
+                reply_markup=kb,
+            )
+        log.info("Forwarded photo album (%d photos) → TG", len(attaches))
+        return True
+    log.warning("send_photo_album failed, falling back to separate photos")
+    return False
+
+
 async def _handle_forward_message(
     link: dict,
     header_text: str,
@@ -239,6 +280,9 @@ async def _handle_forward_message(
 
     full_header = f"{header_text}\n{prefix}"
     if fwd_meaningful:
+        extra = escape(fwd_text) if fwd_text else ""
+        if await _send_photo_album(fwd_meaningful, full_header, extra, client, sender, kb=kb):
+            return
         text_sent = False
         for i, attach in enumerate(fwd_meaningful):
             if i == 0 and fwd_text:
@@ -408,6 +452,9 @@ def create_max_client(
         ]
 
         if meaningful_attaches:
+            extra = f"{reply}{escape(msg.text)}" if (reply or msg.text) else ""
+            if await _send_photo_album(meaningful_attaches, header_text, extra, client, sender, kb=kb):
+                return
             text_sent = False
             for i, attach in enumerate(meaningful_attaches):
                 if i == 0:

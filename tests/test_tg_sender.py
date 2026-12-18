@@ -1,11 +1,11 @@
-"""Tests for app/tg_sender.py — TelegramSender.send_poll, send_video, __init__."""
+"""Tests for app/tg_sender.py — TelegramSender.send_poll, send_video, send_photo_album, __init__."""
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from telegram.constants import PollLimit
 
-from app.tg_sender import TelegramSender
+from app.tg_sender import TG_CAPTION_MAX, TRUNCATED_LABEL, TelegramSender
 
 
 def _make_sender() -> TelegramSender:
@@ -13,8 +13,64 @@ def _make_sender() -> TelegramSender:
     sender._bot = MagicMock()
     sender._bot.send_poll = AsyncMock()
     sender._bot.send_video = AsyncMock()
+    sender._bot.send_media_group = AsyncMock(return_value=[MagicMock()])
     sender._chat_id = "123"
     return sender
+
+
+class TestSendPhotoAlbum:
+    @pytest.mark.asyncio
+    async def test_caption_on_first_photo_only(self):
+        sender = _make_sender()
+
+        assert await sender.send_photo_album([b"a", b"b", b"c"], caption="cap") is True
+
+        sender._bot.send_media_group.assert_awaited_once()
+        media = sender._bot.send_media_group.await_args.kwargs["media"]
+        assert len(media) == 3
+        assert media[0].caption == "cap"
+        assert all(item.caption is None for item in media[1:])
+        assert all(item.parse_mode == "HTML" for item in media)
+
+    @pytest.mark.asyncio
+    async def test_long_caption_truncated(self):
+        sender = _make_sender()
+        long_caption = "x" * (TG_CAPTION_MAX + 100)
+
+        await sender.send_photo_album([b"a", b"b"], caption=long_caption)
+
+        media = sender._bot.send_media_group.await_args.kwargs["media"]
+        assert media[0].caption.endswith(TRUNCATED_LABEL)
+        assert len(media[0].caption) == TG_CAPTION_MAX
+
+    @pytest.mark.asyncio
+    async def test_reply_keyboard_moves_caption_to_separate_message(self):
+        sender = _make_sender()
+        sender.send = AsyncMock()
+        kb = object()
+
+        assert await sender.send_photo_album([b"a", b"b"], caption="cap", reply_markup=kb) is True
+
+        media = sender._bot.send_media_group.await_args.kwargs["media"]
+        assert all(item.caption is None for item in media)
+        sender.send.assert_awaited_once_with("cap", reply_markup=kb)
+
+    @pytest.mark.asyncio
+    async def test_chunks_larger_albums_into_groups_of_ten(self):
+        sender = _make_sender()
+
+        await sender.send_photo_album([b"p"] * 25, caption="cap")
+
+        assert sender._bot.send_media_group.await_count == 3
+        sizes = [len(call.kwargs["media"]) for call in sender._bot.send_media_group.await_args_list]
+        assert sizes == [10, 10, 5]
+
+    @pytest.mark.asyncio
+    async def test_failure_returns_false(self):
+        sender = _make_sender()
+        sender._bot.send_media_group = AsyncMock(return_value=None)
+
+        assert await sender.send_photo_album([b"a", b"b"], caption="cap") is False
 
 
 class TestSendPoll:

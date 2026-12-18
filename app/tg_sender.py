@@ -3,7 +3,7 @@ import io
 import logging
 from typing import Sequence
 
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, InputFile
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputMediaPhoto
 from telegram.constants import ParseMode, PollLimit
 from telegram.error import RetryAfter, TimedOut
 from telegram.request import HTTPXRequest
@@ -13,6 +13,7 @@ log = logging.getLogger(__name__)
 TG_MAX_LENGTH = 4096
 TG_CAPTION_MAX = 1024
 MAX_RETRIES = 3
+TRUNCATED_LABEL = "\n\n[...усечено]"
 
 
 def reply_keyboard(max_chat_id) -> InlineKeyboardMarkup:
@@ -59,7 +60,7 @@ class TelegramSender:
 
     def _truncate_caption(self, text: str) -> str:
         if len(text) > TG_CAPTION_MAX:
-            return text[: TG_CAPTION_MAX - 20] + "\n\n[...усечено]"
+            return text[: TG_CAPTION_MAX - len(TRUNCATED_LABEL)] + TRUNCATED_LABEL
         return text
 
     async def _retry(self, coro_factory):
@@ -84,7 +85,7 @@ class TelegramSender:
             return
 
         if len(text) > TG_MAX_LENGTH:
-            text = text[: TG_MAX_LENGTH - 20] + "\n\n[...усечено]"
+            text = text[: TG_MAX_LENGTH - len(TRUNCATED_LABEL)] + TRUNCATED_LABEL
 
         await self._retry(
             lambda: self._bot.send_message(
@@ -106,6 +107,34 @@ class TelegramSender:
                 reply_markup=reply_markup,
             )
         )
+
+    async def send_photo_album(self, photos: Sequence[bytes], caption: str = "", reply_markup=None) -> bool:
+        """Send photos as a single Telegram album (media group).
+
+        The caption is set on the first photo. Bot API sendMediaGroup has no reply_markup support,
+        so with a reply keyboard the caption is sent as a separate message carrying the button.
+        Chunks of 10 photos — Telegram's hard limit."""
+        album_caption = self._truncate_caption(caption) if caption and reply_markup is None else None
+        media = [
+            InputMediaPhoto(io.BytesIO(data), caption=album_caption if i == 0 else None,
+                            parse_mode=ParseMode.HTML)
+            for i, data in enumerate(photos)
+        ]
+        sent_any = False
+        for i in range(0, len(media), 10):
+            chunk = list(media[i:i + 10])
+            result = await self._retry(
+                lambda chunk=chunk: self._bot.send_media_group(
+                    chat_id=self._chat_id,
+                    media=chunk,
+                )
+            )
+            if result is None and not sent_any:
+                return False
+            sent_any = sent_any or result is not None
+        if sent_any and reply_markup is not None and caption:
+            await self.send(caption, reply_markup=reply_markup)
+        return sent_any
 
     async def send_document(self, data: bytes, caption: str = "", filename: str = "file", reply_markup=None) -> None:
         caption = self._truncate_caption(caption)
